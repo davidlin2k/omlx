@@ -469,7 +469,8 @@ class ModelSettings:
             Also covers the routed-expert gate/up of Qwen3.8-Flash-Next
             (affine Q4 / GS64 experts); the MTP draft layer and the down
             projection stay on the A16 path. DeepSeek V4.1 covers its affine
-            GS64 routed experts, shared expert and dense projections. MiniMax
+            GS64 routed experts, shared expert and dense projections, and the
+            t2 to t3 trellis routed experts of its oQh builds. MiniMax
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64

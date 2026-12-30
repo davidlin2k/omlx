@@ -531,31 +531,30 @@ STORE
 """
 
 QUANTIZE = r"""
+    constexpr int V = XG / 128;
     const uint lane = thread_index_in_simdgroup;
     const int b = int(threadgroup_position_in_grid.x), m = int(threadgroup_position_in_grid.y);
-    const size_t at = size_t(m) * K + b * 512 + int(lane) * 16;
+    const size_t at = size_t(m) * K + b * XG + int(lane) * (4 * V);
     const device half4* p = (const device half4*)(x + at);
-    half4 v[4];
     half top = 0.0h;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] = p[i];
-        const half4 a = abs(v[i]);
+    for (int i = 0; i < V; ++i) {
+        const half4 a = abs(p[i]);
         top = max(top, max(max(a.x, a.y), max(a.z, a.w)));
     }
     const float scale = max(float(simd_max(top)), 1e-8f) / 127.0f;
     device char4* o = (device char4*)(q + at);
     int sum = 0;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int4 c = int4(rint(float4(v[i]) / scale));
+    for (int i = 0; i < V; ++i) {
+        const int4 c = int4(rint(float4(p[i]) / scale));
         sum += c.x + c.y + c.z + c.w;
         o[i] = char4(c);
     }
     sum = simd_sum(sum);
     if (lane == 0) {
-        qs[m * (K / 512) + b] = scale;
-        qsum[m * (K / 512) + b] = scale * float(sum);
+        qs[m * (K / XG) + b] = scale;
+        qsum[m * (K / XG) + b] = scale * float(sum);
     }
 """
 
@@ -742,6 +741,22 @@ def _quantize_kernel():
     return _KERNELS["quantize"]
 
 
+def quantize_rows(
+    x: mx.array, rows: int, k: int, group: int, pad: int = 0
+) -> list[mx.array]:
+    """The first ``rows`` rows of rotated fp16 ``x`` [.., k] as int8, with a scale
+    and a scaled sum per ``group`` columns. ``pad`` rows without values follow."""
+    shape = (rows + pad, k // group)
+    return _quantize_kernel()(
+        inputs=[x],
+        template=[("K", k), ("XG", group)],
+        grid=(32 * shape[1], rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(rows + pad, k), shape, shape],
+        output_dtypes=[mx.int8, mx.float32, mx.float32],
+    )
+
+
 def _a8_kernel(code: str):
     key = ("a8", code)
     if key not in _KERNELS:
@@ -828,21 +843,13 @@ class DensePrefill:
         ``t6`` stays on fp16: int8 rows add a quarter to its rounding error."""
         return self.nax and m >= A8_ROWS and self.k % 512 == 0 and self.code != "t6"
 
-    def quantize(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    def quantize(self, x: mx.array) -> list[mx.array]:
         """Rotated int8 rows, padded to whole tiles, with a scale and a scaled
         sum per 512 columns."""
         xr = self.rotate(x)[0]
-        mp, g = xr.shape[0], self.k // 512
-        return _quantize_kernel()(
-            inputs=[xr],
-            template=[("K", self.k)],
-            grid=(32 * g, mp, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(mp, self.k), (mp, g), (mp, g)],
-            output_dtypes=[mx.int8, mx.float32, mx.float32],
-        )
+        return quantize_rows(xr, xr.shape[0], self.k, 512)
 
-    def a8(self, m: int, quantized: tuple[mx.array, mx.array, mx.array]) -> mx.array:
+    def a8(self, m: int, quantized: list[mx.array]) -> mx.array:
         """The product with the ``m`` rows ``quantize`` packed, on int8 weights
         decoded for one call."""
         mp = quantized[0].shape[0]

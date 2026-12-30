@@ -229,6 +229,20 @@ def group_to_threadgroup(code: str, row_stride: int, halves: bool) -> str:
     return "\n".join(out)
 
 
+def group_to_bytes(code: str, row_stride: int) -> str:
+    """``group_store``: decode one group into threadgroup int8 values
+    ``level - 128``, rows ``row_stride`` bytes apart."""
+    out = [
+        "__attribute__((always_inline)) inline void group_store(uint pv, uint4 c, thread const uint* e, threadgroup uint* o) {"
+    ]
+    for ql in range(16):
+        out.append(
+            f"  {{ {quad_d(code, ql)} o[{(ql >> 2) * row_stride // 4 + (ql & 3)}] = d ^ 0x80808080u; }}"
+        )
+    out.append("}")
+    return "\n".join(out)
+
+
 def repack(words: np.ndarray, code: str, n: int, k: int) -> np.ndarray:
     """FITQ tile-major words of an [n, k] matrix -> the kernels' group order.
 

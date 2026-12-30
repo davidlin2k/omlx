@@ -1122,7 +1122,7 @@ _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not ve
 
 _OQH_PREFILL_REASON = (
     "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
-    "oQh version 2 builds."
+    "and DeepSeek V4.1 oQh version 2 builds."
 )
 
 

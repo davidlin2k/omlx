@@ -19,6 +19,7 @@ from mlx_lm.utils import load_model  # noqa: E402
 from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
+from omlx.cache.paged_ssd_cache import numerics_revision_for_model  # noqa: E402
 from omlx.custom_kernels.nax import is_nax_available  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
 from omlx.custom_kernels.trellis import (  # noqa: E402
@@ -42,6 +43,8 @@ from omlx.oqh.trellis import (  # noqa: E402
     install,
 )
 from omlx.patches import live_rows, mlx_lm_mtp, qwen35_oq_a8  # noqa: E402
+from omlx.patches.deepseek_v41 import language as v41_language  # noqa: E402
+from omlx.patches.deepseek_v41.config import ModelConfig  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -2024,6 +2027,106 @@ def test_trellis_moe_rows_that_share_experts_match_one_row_decode(picks):
     for rows in range(2, len(picks) + 1):
         got = block.decode_batch(x[:rows], inds[:rows], scores[:rows])
         assert mx.array_equal(got, want[:rows]).item(), rows
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+@pytest.mark.parametrize("hidden,inter", [(1536, 768), (1024, 512)])
+@pytest.mark.parametrize("code", ["t2", "t2p5", "t3"])
+def test_trellis_moe_a8_prefill_matches_exact_arithmetic(code, hidden, inter):
+    rng = np.random.default_rng(37)
+    isign = _sign_bits(rng, hidden)
+    names = ("tq_words", "tq_rscale", "tq_osign")
+    gate_up, w1 = _trellis_experts(rng, code, 2 * inter, hidden, isign)
+    down, w2 = _trellis_experts(rng, code, hidden, inter)
+    shared_gu = _trellis_matrix(rng, "t6", 2 * inter, hidden, isign)[0]
+    shared_dn = _trellis_matrix(rng, "t6", hidden, inter)[0]
+    block = moe_kernels.MoEBlock(
+        code,
+        "t6",
+        hidden,
+        inter,
+        2,
+        _stacked(gate_up),
+        _stacked(down),
+        moe_kernels.Shared(
+            *(mx.array(shared_gu[n].reshape(-1)) for n in names),
+            *(mx.array(shared_dn[n].reshape(-1)) for n in (*names, "tq_isign")),
+            mx.array(rng.normal(0, 0.05, (1, hidden)), mx.bfloat16),
+        ),
+        ("silu", 10.0),
+    )
+    # Experts 0 to 5 take 300, 150, 99, 45, 5 and 1 rows, 6 and 7 none.
+    picks = [[0, 1]] * 150 + [[0, 2]] * 99 + [[3, 0]] * 45 + [[4, 0]] * 5 + [[0, 5]]
+    inds = mx.array(rng.permutation(picks), mx.uint32)
+    rows = len(picks)
+    x = mx.array(rng.normal(0, 1, (rows, hidden)), mx.bfloat16)
+    scores = mx.array(rng.uniform(0.1, 1, inds.shape), mx.bfloat16)
+
+    def slots(count=rows):
+        contrib, inv = block._prefill_contributions(
+            x[:count], inds[:count], scores[:count]
+        )
+        return contrib[inv].reshape(count, 3, hidden)
+
+    plain, few = slots(), slots(rows - 1)
+    mx.eval(plain, few)
+    block.a8_min_tokens = rows
+    got = slots()
+    assert mx.array_equal(slots(rows - 1), few)
+    assert mx.array_equal(got[:, 2], plain[:, 2])
+
+    w1, w2 = (mx.array(w.astype(np.float32)) for w in (w1, w2))
+    pre = mx.einsum("rh,enh->ren", x.astype(mx.float32), w1)
+    gate, up = mx.split(pre, 2, axis=-1)
+    act = nn.silu(mx.minimum(gate, 10.0)) * mx.clip(up, -10.0, 10.0)
+    want = mx.einsum("rei,ehi->reh", act, w2)[mx.arange(rows)[:, None], inds]
+    want = want * scores[..., None].astype(mx.float32)
+    for expert in range(6):
+        row, slot = (mx.array(i) for i in np.nonzero(np.array(inds) == expert))
+        assert not mx.array_equal(got[row, slot], plain[row, slot]), expert
+        assert _rel(got[row, slot].astype(mx.float32), want[row, slot]) < 0.02, expert
+
+
+def _trellis_v41_moe(**config):
+    rng = np.random.default_rng(43)
+    moe = v41_language.MoE(
+        ModelConfig(
+            dim=512,
+            moe_inter_dim=256,
+            n_routed_experts=8,
+            n_activated_experts=2,
+            **config,
+        )
+    )
+    moe.gate.weight = mx.array(rng.normal(0, 1, (8, 512)), mx.bfloat16)
+    isign = _sign_bits(rng, 512)
+    weights = {}
+    for name, tensors in (
+        ("e.gate_up_proj", _trellis_experts(rng, "t3", 512, 512, isign)[0]),
+        ("e.down_proj", _trellis_experts(rng, "t3", 512, 256)[0]),
+        ("w1", _trellis_matrix(rng, "t6", 256, 512, isign)[0]),
+        ("w3", _trellis_matrix(rng, "t6", 256, 512, isign)[0]),
+        ("w2", _trellis_matrix(rng, "t6", 512, 256)[0]),
+    ):
+        weights.update({f"{name}.{k}": mx.array(v) for k, v in tensors.items()})
+    moe.experts = TrellisExperts(moe.experts, "e", weights)
+    for name in ("w1", "w3", "w2"):
+        setattr(moe.shared_experts, name, TrellisLinear(name, weights))
+    install(moe)
+    return moe
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")
+def test_deepseek_v41_a8_setting_reaches_the_trellis_experts():
+    off = _trellis_v41_moe()
+    on = _trellis_v41_moe(a8_prefill=True, a8_prefill_min_tokens=200)
+    x = mx.random.normal((1, 200, 512)).astype(mx.bfloat16)
+    want, got = off(x, None), on(x, None)
+    assert not mx.array_equal(got, want)
+    assert _rel(got.astype(mx.float32), want.astype(mx.float32)) < 0.02
+    assert mx.array_equal(on(x[:, :199], None), off(x[:, :199], None))
+    assert numerics_revision_for_model(off) is None
+    assert numerics_revision_for_model(on) == "a8-prefill-1,a8-trellis-experts-1"
 
 
 def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):

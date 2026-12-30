@@ -876,6 +876,8 @@ class MoE(nn.Module):
                     self.gate._config.n_activated_experts,
                 )
             ) or False
+            if block and not self.experts.offloaded:
+                block.a8_min_tokens = self._a8_min_tokens
             object.__setattr__(self, "_trellis_block", block)
         return block or None
 

@@ -18,7 +18,9 @@ row.
 Prefill rotates each token row once, sorts the (token, expert) pairs by expert,
 and runs one gather GEMM each for gate+up (reading token rows through the
 sorted pairs) and down over tiles of one expert's rows; the shared expert is
-expert ``NE`` in the pair list.
+expert ``NE`` in the pair list. With ``a8_min_tokens`` set, the routed experts of
+the t2 to t3 codes multiply int8 rows with one scale per row (``A8_LOOP``); the
+shared expert keeps its fp16 rows.
 """
 
 from __future__ import annotations
@@ -632,6 +634,57 @@ GEMM_NAX = r"""
     }
 """
 
+A8_LOOP = r"""
+    threadgroup uint* Wb = (threadgroup uint*)smem;
+    const short2 at = BaseNAXFrag::get_coord();
+    const device uint* qrow[TM][2];
+    float qscale[TM][2];
+    for (short i = 0; i < TM; ++i)
+        for (short r = 0; r < 2; ++r) {
+            const int pr = start + min(int(tm) + i * 16 + at.y + 8 * r, len - 1);
+            const int t = DN ? pr : int(order[pr]) / TOPK1;
+            qrow[i][r] = (const device uint*)(q + size_t(t) * K + at.x);
+            qscale[i][r] = qs[t];
+        }
+    NAXTile<int, TM, TN> Itile;
+    Itile.clear();
+DECODE
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        group_store(pv, c, e, Wb + ((16 * dtr + 4 * dg) * BKP) / 4 + 4 * dtc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tm) >= len) continue;
+        OMLX_NAX_NO_UNROLL
+        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+            NAXTile<int8_t, TM, TK> Atile;
+            NAXTile<int8_t, TN, TK> Btile;
+            OMLX_NAX_UNROLL
+            for (short j = 0; j < TK; ++j)
+                OMLX_NAX_UNROLL
+                for (short r = 0; r < 2; ++r) {
+                    OMLX_NAX_UNROLL
+                    for (short i = 0; i < TM; ++i) {
+                        const char4 v = as_type<char4>(qrow[i][r][(k + kk1) / 4 + 4 * j]);
+                        thread auto& f = Atile.frag_at(i, j);
+                        f[4 * r] = v.x; f[4 * r + 1] = v.y; f[4 * r + 2] = v.z; f[4 * r + 3] = v.w;
+                    }
+                    OMLX_NAX_UNROLL
+                    for (short i = 0; i < TN; ++i) {
+                        const char4 v = as_type<char4>(Wb[((tn + 16 * i + at.y + 8 * r) * BKP + kk1 + 16 * j + at.x) / 4]);
+                        thread auto& f = Btile.frag_at(i, j);
+                        f[4 * r] = v.x; f[4 * r + 1] = v.y; f[4 * r + 2] = v.z; f[4 * r + 3] = v.w;
+                    }
+                }
+            tile_matmad_nax(Itile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        }
+    }
+    OMLX_NAX_UNROLL
+    for (short i = 0; i < TM; ++i)
+        OMLX_NAX_UNROLL
+        for (short j = 0; j < TN; ++j)
+            OMLX_NAX_UNROLL
+            for (short e = 0; e < 8; ++e) Dtile.frag_at(i, j)[e] = float(Itile.frag_at(i, j)[e]) * qscale[i][e >> 2];
+"""
+
 ACT_ROTATE_512 = r"""
     const uint lane = thread_index_in_simdgroup;
     const int p = int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup);
@@ -992,7 +1045,7 @@ def _decode_body(mode: str, mixed: bool, small: bool) -> str:
     return HEAD + rows + select + main + PRE_Z + tail
 
 
-def _gemm_source(source: str) -> str:
+def _gemm_source(source: str, a8: bool) -> str:
     a = source.index("    for (int k = 0; k < K; k += BK) {")
     b = source.index("    const float cen = cf[0];")
     loop = source[a:b]
@@ -1006,6 +1059,14 @@ def _gemm_source(source: str) -> str:
     tail = source[b:].replace(
         "const float cen = cf[0];", "const float cen = sh ? cf[1] : cf[0];", 1
     )
+    if a8:
+        decode = loop[: loop.index("        threadgroup_barrier")]
+        loop = A8_LOOP.replace("DECODE\n", decode)
+        tail = gemv.replace_once(
+            tail,
+            "for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];",
+            "if (!sh) t = qsum[pr];\n        else for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];",
+        )
     return (
         head + "    if (sh) {\n" + loop_s + "    } else {\n" + loop + "    }\n" + tail
     )
@@ -1016,21 +1077,25 @@ def _renamed(source: str, name: str) -> str:
 
 
 @cache
-def _gemm_kernel(code: str, shared_code: str, nax: bool):
+def _gemm_kernel(code: str, shared_code: str, nax: bool, a8: bool):
     stride, halves = (72, False) if nax else (40, True)
     header = (
         (NAX_TILE_HEADER if nax else "")
         + codes.HELPERS
-        + codes.group_to_threadgroup(code, stride, halves)
+        + (
+            codes.group_to_bytes(code, stride)
+            if a8
+            else codes.group_to_threadgroup(code, stride, halves)
+        )
     )
     source = GEMM_NAX if nax else GEMM_SIMD
-    if shared_code != code:
+    if a8 or shared_code != code:
         header += "\n" + _renamed(
             codes.group_to_threadgroup(shared_code, stride, halves), "group_store"
         )
-        source = _gemm_source(source)
+        source = _gemm_source(source, a8)
     return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_gemm_{'nax' if nax else 'simd'}_{code}_{shared_code}",
+        name=f"omlx_trellis_moe_gemm_{'a8' if a8 else 'nax' if nax else 'simd'}_{code}_{shared_code}",
         input_names=[
             "w",
             "wsh",
@@ -1045,7 +1110,8 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool):
             "order",
             "scores",
             "sgl",
-        ],
+        ]
+        + ["q", "qs", "qsum"] * a8,
         output_names=["y"],
         header=header,
         source=source,
@@ -1308,11 +1374,13 @@ class MoEBlock:
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
         self.nax = is_nax_available()
+        self.a8_min_tokens = None
         centres = [
             codes.threadgroup_centre(c, halves=not self.nax)
             for c in (code, self.shared_code)
         ]
         self.cf_prefill = mx.array(centres, dtype=mx.float32)
+        self.cf_a8 = mx.array([codes.CENTRE[code] - 128, centres[1]], mx.float32)
         self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, self.n_gu)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
@@ -1345,6 +1413,7 @@ class MoEBlock:
         mx.eval(
             *(getattr(self, name) for name in names),
             self.cf_prefill,
+            self.cf_a8,
         )
 
     def _bm(self, m: int) -> int:
@@ -1631,7 +1700,14 @@ class MoEBlock:
             output_shapes=[(m, h), (m * (h // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )
-        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax)
+        a8 = (
+            self.a8_min_tokens is not None
+            and self.nax
+            and m >= self.a8_min_tokens
+            and codes.SPEC[self.code]["kind"] == "syav"
+        )
+        centres = self.cf_a8 if a8 else self.cf_prefill
+        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax, a8)
         common = [
             ("W", codes.SPEC[self.code]["W"]),
             ("WS", codes.SPEC[self.shared_code]["W"]),
@@ -1650,11 +1726,12 @@ class MoEBlock:
                 self.prssh_gu,
                 self.os_gu,
                 self.ossh_gu,
-                self.cf_prefill,
+                centres,
                 tiles,
                 order,
                 scores,
                 sgl,
+                *(gemm.quantize_rows(xr, m, h, h) if a8 else ()),
             ],
             template=[("N", self.n_gu), ("K", h), ("DN", 0)]
             + [("REM", h // 16 % 32), ("XG", min(ro, 512))]
@@ -1702,11 +1779,12 @@ class MoEBlock:
                 self.prssh_dn,
                 self.os_dn,
                 self.ossh_dn,
-                self.cf_prefill,
+                centres,
                 tiles,
                 order,
                 scores,
                 sgl,
+                *(gemm.quantize_rows(hr, m * self.top_k, i, i, pad) if a8 else ()),
             ],
             template=[("N", h), ("K", i), ("DN", 1)]
             + [("REM", i // 16 % 32), ("XG", min(rd, 512))]
