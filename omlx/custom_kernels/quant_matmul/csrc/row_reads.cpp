@@ -3,14 +3,17 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
@@ -109,6 +112,104 @@ class ReadRows : public mx::Primitive {
   std::vector<std::shared_ptr<Table>> tables_;
 };
 
+// An Apple SSD serves about 230K random reads a second and 14 GB/s, so reading
+// through a hole costs less than a second read until the hole reaches 64 KiB.
+constexpr int64_t kMaxGap = 64 * 1024;
+constexpr int64_t kMaxRead = 1024 * 1024;
+constexpr size_t kReaders = 16;
+
+struct Column {
+  int fd;
+  int64_t base;
+  int64_t bytes;
+};
+
+// One positional read of sorted rows [first, last) of a column.
+struct Read {
+  uint32_t column;
+  uint32_t first;
+  uint32_t last;
+};
+
+struct Lookup {
+  int64_t row;
+  uint32_t position;
+};
+
+std::vector<mx::array>
+read_columns(const std::vector<Column>& columns, const int64_t* rows, size_t count) {
+  std::vector<Lookup> lookups(count);
+  for (size_t i = 0; i < count; ++i) {
+    lookups[i] = {rows[i], static_cast<uint32_t>(i)};
+  }
+  std::sort(lookups.begin(), lookups.end(), [](const Lookup& a, const Lookup& b) {
+    return a.row < b.row;
+  });
+
+  std::vector<Read> reads;
+  std::vector<mx::array> outputs;
+  std::vector<char*> to;
+  for (uint32_t c = 0; c < columns.size(); ++c) {
+    const int64_t bytes = columns[c].bytes;
+    for (uint32_t first = 0, i = 1; first < count; ++i) {
+      if (i == count || (lookups[i].row - lookups[i - 1].row - 1) * bytes > kMaxGap ||
+          (lookups[i].row - lookups[first].row + 1) * bytes > kMaxRead) {
+        reads.push_back({c, first, i});
+        first = i;
+      }
+    }
+    outputs.emplace_back(
+        mx::allocator::malloc(count * bytes),
+        mx::Shape{static_cast<int>(count), static_cast<int>(bytes)},
+        mx::uint8);
+    to.push_back(outputs.back().data<char>());
+  }
+
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  auto* next_read = &next;
+  auto* bad = &failed;
+  const auto* all_reads = &reads;
+  const auto* sorted = &lookups;
+  const auto* cols = &columns;
+  const auto* targets = &to;
+  dispatch_apply(
+      kReaders, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t) {
+        std::vector<char> buffer(kMaxRead);
+        for (size_t r; (r = next_read->fetch_add(1)) < all_reads->size() && !bad->load();) {
+          const Read& read = (*all_reads)[r];
+          const Column& column = (*cols)[read.column];
+          const int64_t start = (*sorted)[read.first].row;
+          const int64_t length = ((*sorted)[read.last - 1].row - start + 1) * column.bytes;
+          for (int64_t got = 0; got < length;) {
+            const auto n = ::pread(
+                column.fd,
+                buffer.data() + got,
+                length - got,
+                column.base + start * column.bytes + got);
+            if (n > 0) {
+              got += n;
+            } else if (n == 0 || errno != EINTR) {
+              bad->store(true);
+              return;
+            }
+          }
+          char* out = (*targets)[read.column];
+          for (uint32_t i = read.first; i < read.last; ++i) {
+            const Lookup& lookup = (*sorted)[i];
+            std::memcpy(
+                out + lookup.position * column.bytes,
+                buffer.data() + (lookup.row - start) * column.bytes,
+                column.bytes);
+          }
+        }
+      });
+  if (failed) {
+    throw std::runtime_error("[read_columns] Cannot read the n-gram table's file.");
+  }
+  return outputs;
+}
+
 }
 
 void register_bindings(nb::module_& m) {
@@ -129,6 +230,21 @@ void register_bindings(nb::module_& m) {
       nb::arg("parts"),
       "Lazy uint8 rows [len(offsets), row_bytes] for each part (fd, offsets, row_bytes), all "
       "read in parallel when they are evaluated.");
+  m.def(
+      "read_columns",
+      [](const std::vector<std::tuple<int, int64_t, int64_t>>& parts,
+         nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> rows) {
+        std::vector<Column> columns;
+        for (const auto& [fd, base, row_bytes] : parts) {
+          columns.push_back({fd, base, row_bytes});
+        }
+        nb::gil_scoped_release release;
+        return read_columns(columns, rows.data(), rows.shape(0));
+      },
+      nb::arg("parts"),
+      nb::arg("rows"),
+      "uint8 rows [len(rows), row_bytes] of each column (fd, file offset, row_bytes), in input "
+      "order. Reads without the GIL and returns when every row is there.");
 }
 
 }

@@ -1093,6 +1093,7 @@ def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
         return original(fd, count, offset)
 
     monkeypatch.setattr(storage.os, "pread", counted)
+    monkeypatch.setattr(storage, "_READ_COLUMNS", None)
     try:
         enough = storage.SCALE_CACHE_SHARE * scales.nbytes
         assert storage.cache_scales([embed], enough - 1) is None
@@ -1185,6 +1186,40 @@ def test_evicted_warm_pages_keep_only_that_tensor_on_reads(tmp_path, monkeypatch
         assert not calls
     finally:
         reader.close()
+
+
+@pytest.mark.skipif(storage._READ_COLUMNS is None, reason="needs the built extension")
+def test_native_wide_reads_return_the_bytes_of_the_python_reader(tmp_path, monkeypatch):
+    path, count = tmp_path / "wide.safetensors", 200_000
+    rng = np.random.default_rng(7)
+    tensors = {
+        "w": (rng.integers(0, 2**32, (count, 32), dtype=np.uint32), "U32"),
+        "s": (rng.integers(0, 2**16, (count, 8), dtype=np.uint16), "BF16"),
+        "b": (rng.integers(0, 2**16, (count, 8), dtype=np.uint16), "BF16"),
+    }
+    raw_safetensors(path, tensors)
+    embed = DiskEngramEmbedding(path, "w", "s", bias_key="b", bits=4)
+    # Repeats, dense runs, holes on both sides of the split size and both table ends.
+    rows = np.concatenate(
+        [rng.integers(0, count, 5000), np.arange(9000, 20000), [0, 0, count - 1, 511, 1025]]
+    )
+    rng.shuffle(rows)
+    try:
+        for (part, dtype), (raw, tag) in zip(embed._read_rows(rows), tensors.values()):
+            assert dtype == tag
+            np.testing.assert_array_equal(np.asarray(part), raw[rows].view(np.uint8))
+        native = embed(mx.array(rows))
+        with pytest.raises(IndexError):
+            embed._read_rows(np.append(rows, count))
+        monkeypatch.setattr(storage, "_READ_COLUMNS", None)
+        python = embed(mx.array(rows))
+        assert mx.array_equal(native.view(mx.uint16), python.view(mx.uint16)).item()
+        monkeypatch.undo()
+        os.truncate(path, path.stat().st_size - 16)
+        with pytest.raises(RuntimeError, match="Cannot read"):
+            embed._read_rows(rows)
+    finally:
+        embed.close()
 
 
 def test_page_read_failure_drains_workers_before_close(tmp_path, monkeypatch):

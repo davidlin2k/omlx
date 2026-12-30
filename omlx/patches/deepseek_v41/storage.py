@@ -50,6 +50,7 @@ _MLX_DTYPES = {
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 PAGE_IO_WORKERS = 48
 _READ_ROWS = getattr(quant_kernels._ext, "read_rows", None)
+_READ_COLUMNS = getattr(quant_kernels._ext, "read_columns", None)
 _PAGE_IO_POOL = ThreadPoolExecutor(
     max_workers=PAGE_IO_WORKERS, thread_name_prefix="v41-page-io"
 )
@@ -211,6 +212,12 @@ class TensorFile:
         row_bytes = (end - start) // entry["shape"][0]
         offsets = self._start + start + np.asarray(rows).reshape(-1) * row_bytes
         return self._file.fileno(), offsets.tolist(), row_bytes
+
+    def column(self, key):
+        """Where the rows of ``key`` lie: (file descriptor, file offset, bytes a row)."""
+        entry = self.header[key]
+        start, end = entry["data_offsets"]
+        return self._file.fileno(), self._start + start, (end - start) // entry["shape"][0]
 
     def read(self, key, rows=None, *, metal_backed=False):
         with self._lock:
@@ -561,6 +568,18 @@ class DiskEngramEmbedding(nn.Module):
                 for reader, key in pairs:
                     if key is not None:
                         reader.advise_rows(key, host)
+            elif self._resident is None and _READ_COLUMNS is not None:
+                held = [(reader, key) for reader, key in pairs if key is not None]
+                rows = host.reshape(-1)
+                if rows.min() < 0 or rows.max() >= self._weights.header[
+                    self._weight_key
+                ]["shape"][0]:
+                    raise IndexError("Engram row outside table")
+                raw = _READ_COLUMNS([reader.column(key) for reader, key in held], rows)
+                return [
+                    (part, reader.header[key]["dtype"])
+                    for part, (reader, key) in zip(raw, held)
+                ]
             result = []
             for reader, key in pairs:
                 if key is None:
