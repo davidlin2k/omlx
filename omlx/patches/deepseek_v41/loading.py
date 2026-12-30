@@ -40,6 +40,7 @@ from .storage import (
     TensorFile,
     cache_scales,
     decode_array,
+    open_records,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,6 +316,7 @@ def load(
             # Converted tables may live in their own file under another key.
             if not in_scope(f"{module}.weight"):
                 continue
+            sources = []
             for key_field, file_field in (
                 ("weight_key", "weight_file"),
                 ("scale_key", "scale_file"),
@@ -324,6 +326,7 @@ def load(
                 if key is None:
                     continue
                 engram_keys.add(key)
+                sources.append((path / (spec.get(file_field) or spec["weight_file"]), key))
                 if format_spec.get("engram_in_index") and mapping.get(key) != (
                     spec.get(file_field) or spec["weight_file"]
                 ):
@@ -341,6 +344,8 @@ def load(
                     bias_key=spec.get("bias_key"),
                     bits=spec.get("bits"),
                     group_size=spec.get("group_size", 32),
+                    records=open_records(path, module, sources) if engram_ssd_offload else None,
+                    records_key=f"{module}.records",
                 ),
             )
         if format_spec.get("engram_tables"):

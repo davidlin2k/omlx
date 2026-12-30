@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -121,6 +122,8 @@ constexpr size_t kReaders = 16;
 struct Column {
   int fd;
   int64_t base;
+  // Bytes of each field of a row. Every field gets an output of its own.
+  std::vector<int64_t> fields;
   int64_t bytes;
 };
 
@@ -148,7 +151,7 @@ read_columns(const std::vector<Column>& columns, const int64_t* rows, size_t cou
 
   std::vector<Read> reads;
   std::vector<mx::array> outputs;
-  std::vector<char*> to;
+  std::vector<std::vector<char*>> to(columns.size());
   for (uint32_t c = 0; c < columns.size(); ++c) {
     const int64_t bytes = columns[c].bytes;
     for (uint32_t first = 0, i = 1; first < count; ++i) {
@@ -158,11 +161,13 @@ read_columns(const std::vector<Column>& columns, const int64_t* rows, size_t cou
         first = i;
       }
     }
-    outputs.emplace_back(
-        mx::allocator::malloc(count * bytes),
-        mx::Shape{static_cast<int>(count), static_cast<int>(bytes)},
-        mx::uint8);
-    to.push_back(outputs.back().data<char>());
+    for (const int64_t field : columns[c].fields) {
+      outputs.emplace_back(
+          mx::allocator::malloc(count * field),
+          mx::Shape{static_cast<int>(count), static_cast<int>(field)},
+          mx::uint8);
+      to[c].push_back(outputs.back().data<char>());
+    }
   }
 
   std::atomic<size_t> next{0};
@@ -194,13 +199,14 @@ read_columns(const std::vector<Column>& columns, const int64_t* rows, size_t cou
               return;
             }
           }
-          char* out = (*targets)[read.column];
           for (uint32_t i = read.first; i < read.last; ++i) {
             const Lookup& lookup = (*sorted)[i];
-            std::memcpy(
-                out + lookup.position * column.bytes,
-                buffer.data() + (lookup.row - start) * column.bytes,
-                column.bytes);
+            const char* from = buffer.data() + (lookup.row - start) * column.bytes;
+            for (size_t f = 0; f < column.fields.size(); ++f) {
+              const int64_t field = column.fields[f];
+              std::memcpy((*targets)[read.column][f] + lookup.position * field, from, field);
+              from += field;
+            }
           }
         }
       });
@@ -232,19 +238,21 @@ void register_bindings(nb::module_& m) {
       "read in parallel when they are evaluated.");
   m.def(
       "read_columns",
-      [](const std::vector<std::tuple<int, int64_t, int64_t>>& parts,
+      [](std::vector<std::tuple<int, int64_t, std::vector<int64_t>>> parts,
          nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> rows) {
         std::vector<Column> columns;
-        for (const auto& [fd, base, row_bytes] : parts) {
-          columns.push_back({fd, base, row_bytes});
+        for (auto& [fd, base, fields] : parts) {
+          const int64_t bytes = std::accumulate(fields.begin(), fields.end(), int64_t{0});
+          columns.push_back({fd, base, std::move(fields), bytes});
         }
         nb::gil_scoped_release release;
         return read_columns(columns, rows.data(), rows.shape(0));
       },
       nb::arg("parts"),
       nb::arg("rows"),
-      "uint8 rows [len(rows), row_bytes] of each column (fd, file offset, row_bytes), in input "
-      "order. Reads without the GIL and returns when every row is there.");
+      "uint8 rows [len(rows), bytes] of each field of each column (fd, file offset, bytes of "
+      "the fields of a row), in input order. Reads without the GIL and returns when every row "
+      "is there.");
 }
 
 }

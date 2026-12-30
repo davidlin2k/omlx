@@ -1222,6 +1222,61 @@ def test_native_wide_reads_return_the_bytes_of_the_python_reader(tmp_path, monke
         embed.close()
 
 
+@pytest.mark.skipif(storage._READ_COLUMNS is None, reason="needs the built extension")
+def test_records_replace_the_columns_only_of_their_own_checkpoint(tmp_path):
+    path, count = tmp_path / "table.safetensors", 5000
+    rng = np.random.default_rng(11)
+    tensors = {
+        "w": (rng.integers(0, 2**32, (count, 32), dtype=np.uint32), "U32"),
+        "s": (rng.integers(0, 2**15, (count, 8), dtype=np.uint16), "BF16"),
+        "b": (rng.integers(0, 2**15, (count, 8), dtype=np.uint16), "BF16"),
+    }
+    raw_safetensors(path, tensors)
+    stat = path.stat()
+    parts = [{"key": k, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns} for k in "wsb"]
+    stamp = json.dumps({"version": 1, "tables": {"m": parts}})
+    record = np.concatenate([raw.view(np.uint8) for raw, _ in tensors.values()], axis=1)
+    raw_safetensors(tmp_path / storage.RECORDS_FILE, {"m.records": (record, "U8")})
+    whole = (tmp_path / storage.RECORDS_FILE).read_bytes()
+    length = int.from_bytes(whole[:8], "little")
+    header = json.loads(whole[8 : 8 + length]) | {"__metadata__": {"omlx_engram_records": stamp}}
+    head = json.dumps(header).encode()
+    (tmp_path / storage.RECORDS_FILE).write_bytes(
+        len(head).to_bytes(8, "little") + head + whole[8 + length :]
+    )
+    sources = [(path, key) for key in "wsb"]
+
+    def embed(records):
+        return DiskEngramEmbedding(
+            path, "w", "s", bias_key="b", bits=4, records=records, records_key="m.records"
+        )
+
+    columns, records = embed(None), embed(storage.open_records(tmp_path, "m", sources))
+    try:
+        # A verify block, a prefill chunk, and a verify block read ahead of its use.
+        for rows in (rng.integers(0, count, (3, 24)), rng.integers(0, count, (400, 24))):
+            want = columns(mx.array(rows)).view(mx.uint16)
+            assert mx.array_equal(records(mx.array(rows)).view(mx.uint16), want).item()
+        # Prefill reads on a worker thread and uses the rows on the engine's.
+        rows, prefetch = rng.integers(0, count, (1, 400, 24)), EngramPrefetch()
+        with prefetch.forward():
+            prefetch.submit(records, rows)
+            want = columns(mx.array(rows)).view(mx.uint16)
+            assert mx.array_equal(records(mx.array(rows)).view(mx.uint16), want).item()
+        prefetch.close()
+        rows = rng.integers(0, count, (3, 24))
+        assert records.start(rows)
+        want = columns(mx.array(rows)).view(mx.uint16)
+        assert mx.array_equal(records(mx.array(rows)).view(mx.uint16), want).item()
+    finally:
+        columns.close()
+        records.close()
+    assert records._records._mapping is None
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+    assert storage.open_records(tmp_path, "m", sources) is None
+    assert storage.open_records(tmp_path, "other", sources) is None
+
+
 def test_page_read_failure_drains_workers_before_close(tmp_path, monkeypatch):
     reader, _ = page_table(tmp_path)
     original = storage.os.pread

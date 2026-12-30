@@ -9,6 +9,7 @@ Resident tables retain their packed bytes; prefetch workers only copy CPU rows.
 import ctypes
 import fcntl
 import json
+import logging
 import math
 import mmap
 import os
@@ -24,6 +25,8 @@ import mlx.nn as nn
 import numpy as np
 
 from omlx.custom_kernels.quant_matmul import fast as quant_kernels
+
+logger = logging.getLogger(__name__)
 
 RESIDENT_READ_BYTES = 8 * 1024 * 1024
 # safetensors dtype tag -> numpy transport dtype (bf16 travels as raw uint16).
@@ -213,11 +216,13 @@ class TensorFile:
         offsets = self._start + start + np.asarray(rows).reshape(-1) * row_bytes
         return self._file.fileno(), offsets.tolist(), row_bytes
 
+    def row_bytes(self, key):
+        start, end = self.header[key]["data_offsets"]
+        return (end - start) // self.header[key]["shape"][0]
+
     def column(self, key):
-        """Where the rows of ``key`` lie: (file descriptor, file offset, bytes a row)."""
-        entry = self.header[key]
-        start, end = entry["data_offsets"]
-        return self._file.fileno(), self._start + start, (end - start) // entry["shape"][0]
+        """Where the rows of ``key`` lie: (file descriptor, file offset)."""
+        return self._file.fileno(), self._start + self.header[key]["data_offsets"][0]
 
     def read(self, key, rows=None, *, metal_backed=False):
         with self._lock:
@@ -456,6 +461,34 @@ def dedupe_tuple_ids(ids, verify=False):
     return unique, inverse.reshape(host.shape[:-1])
 
 
+RECORDS_FILE = "engram.records"
+
+
+def open_records(directory, module, sources):
+    """The copy of a table that keeps each row's weight, scales and biases together.
+
+    ``sources`` lists the ``(path, key)`` the copy was made from. Returns the file, or
+    None if there is no copy, or it was made from other files.
+    """
+    path = Path(directory) / RECORDS_FILE
+    if _READ_COLUMNS is None or not path.exists():
+        return None
+    records = TensorFile(path)
+    stamp = json.loads(records.header["__metadata__"]["omlx_engram_records"])
+    made_from = [
+        (part["key"], part["size"], part["mtime_ns"])
+        for part in stamp["tables"].get(module, ())
+    ]
+    stats = [(key, Path(source).stat()) for source, key in sources]
+    if stamp["version"] != 1 or made_from != [
+        (key, stat.st_size, stat.st_mtime_ns) for key, stat in stats
+    ]:
+        records.close()
+        logger.warning("%s was made from another checkpoint; ignoring it", path)
+        return None
+    return records
+
+
 class DiskEngramEmbedding(nn.Module):
     def __init__(
         self,
@@ -467,9 +500,12 @@ class DiskEngramEmbedding(nn.Module):
         bias_key=None,
         bits=None,
         group_size=32,
+        records=None,
+        records_key=None,
     ):
         super().__init__()
         self._lock = RLock()
+        self._records, self._records_key = records, records_key
         self._weights = TensorFile(path)
         try:
             self._scales = (
@@ -510,27 +546,41 @@ class DiskEngramEmbedding(nn.Module):
                     self._bias_key, metal_backed=True
                 )
             self._resident = resident
-            self._weights.close()
-            if self._scales is not self._weights:
-                self._scales.close()
+            self._close_files()
+
+    def _close_files(self):
+        self._weights.close()
+        if self._scales is not self._weights:
+            self._scales.close()
+        if self._records is not None:
+            self._records.close()
 
     def scale_tensors(self):
         """``(file, key)`` of the tensors that hold a few bytes for every row."""
+        if self._records is not None:
+            return []
         keys = (self._scale_key, self._bias_key)
         return [(self._scales, key) for key in keys if key is not None]
 
-    def selected_bytes(self, rows):
-        total = 0
-        for reader, key in (
+    def _columns(self):
+        """``(file, key)`` of the weight, then of the scales and biases it has."""
+        columns = (
             (self._weights, self._weight_key),
             (self._scales, self._scale_key),
             (self._scales, self._bias_key),
-        ):
-            if key is not None:
-                entry = reader.header[key]
-                start, end = entry["data_offsets"]
-                total += (end - start) // entry["shape"][0] * rows
-        return total
+        )
+        return [(reader, key) for reader, key in columns if key is not None]
+
+    def _fields(self):
+        return [reader.row_bytes(key) for reader, key in self._columns()]
+
+    def _tagged(self, raw):
+        """Pair the raw rows of each column with its dtype."""
+        dtypes = [reader.header[key]["dtype"] for reader, key in self._columns()]
+        return list(zip(raw, dtypes))
+
+    def selected_bytes(self, rows):
+        return sum(self._fields()) * rows
 
     def start(self, ids):
         """Start reading a decode-sized lookup for the next __call__ with the same ids, which
@@ -542,48 +592,42 @@ class DiskEngramEmbedding(nn.Module):
             if self._closed or self._resident is not None:
                 return False
             if self._started is None or not np.array_equal(self._started[0], host):
-                pairs = (
-                    (self._weights, self._weight_key),
-                    (self._scales, self._scale_key),
-                    (self._scales, self._bias_key),
-                )
-                pairs = [(reader, key) for reader, key in pairs if key is not None]
-                raw = _READ_ROWS([reader.row_offsets(key, host) for reader, key in pairs])
-                mx.async_eval(raw)
-                tags = [reader.header[key]["dtype"] for reader, key in pairs]
-                self._started = host, list(zip(raw, tags))
+                if self._records is None:
+                    raw = _READ_ROWS([file.row_offsets(key, host) for file, key in self._columns()])
+                    mx.async_eval(raw)
+                else:
+                    raw = _READ_ROWS([self._records.row_offsets(self._records_key, host)])
+                    mx.async_eval(raw)
+                    raw = mx.split(raw[0], np.cumsum(self._fields()[:-1]).tolist(), axis=-1)
+                self._started = host, self._tagged(raw)
             return True
 
     def _read_rows(self, host):
         with self._lock:
             if self._closed:
                 raise RuntimeError("Engram embedding is closed")
-            pairs = (
-                (self._weights, self._weight_key),
-                (self._scales, self._scale_key),
-                (self._scales, self._bias_key),
-            )
-            if self._resident is None and host.size <= ADVISE_MAX_ROWS:
-                # Start every page of all three tensors before copying any.
-                for reader, key in pairs:
-                    if key is not None:
-                        reader.advise_rows(key, host)
-            elif self._resident is None and _READ_COLUMNS is not None:
-                held = [(reader, key) for reader, key in pairs if key is not None]
+            narrow = host.size <= ADVISE_MAX_ROWS
+            if self._resident is None and (
+                self._records is not None or not narrow and _READ_COLUMNS is not None
+            ):
                 rows = host.reshape(-1)
-                if rows.min() < 0 or rows.max() >= self._weights.header[
-                    self._weight_key
-                ]["shape"][0]:
+                count = self._weights.header[self._weight_key]["shape"][0]
+                if rows.size and (rows.min() < 0 or rows.max() >= count):
                     raise IndexError("Engram row outside table")
-                raw = _READ_COLUMNS([reader.column(key) for reader, key in held], rows)
-                return [
-                    (part, reader.header[key]["dtype"])
-                    for part, (reader, key) in zip(raw, held)
-                ]
+                if self._records is None:
+                    parts = [
+                        (*file.column(key), [size])
+                        for (file, key), size in zip(self._columns(), self._fields())
+                    ]
+                else:
+                    parts = [(*self._records.column(self._records_key), self._fields())]
+                return self._tagged(_READ_COLUMNS(parts, rows))
+            if self._resident is None and narrow:
+                # Start every page of all three tensors before copying any.
+                for reader, key in self._columns():
+                    reader.advise_rows(key, host)
             result = []
-            for reader, key in pairs:
-                if key is None:
-                    continue
+            for reader, key in self._columns():
                 if self._resident is None:
                     result.append(reader.read(key, host.reshape(-1)))
                 else:
@@ -620,9 +664,7 @@ class DiskEngramEmbedding(nn.Module):
         with self._lock:
             self._closed = True
             self._resident = None
-            self._weights.close()
-            if self._scales is not self._weights:
-                self._scales.close()
+            self._close_files()
 
 
 SCALE_CACHE_SHARE = 8
