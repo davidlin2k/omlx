@@ -225,6 +225,13 @@ XSOURCE
 
     for (int s = 0; s < steps; ++s) {
         const int kb = s * 128;
+        // A matmul stalls on a load issued next to it. The decode hides this latency.
+        half4 x0[8], x1[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x0[i] = *(XSPACE const half4*)(xa0 + kb + 16 * i);
+            x1[i] = M > 8 ? *(XSPACE const half4*)(xa1 + kb + 16 * i) : half4(0.0h);
+        }
 STORE
         if (s + 1 < steps) LOADW(k_begin + kb + 128)
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -232,8 +239,7 @@ STORE
         for (int j = 0; j < 4; ++j) {
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const half4 a0 = *(XSPACE const half4*)(xa0 + kb + 32 * j + 16 * h);
-                const half4 a1 = *(XSPACE const half4*)(xa1 + kb + 32 * j + 16 * h);
+                const half4 a0 = x0[2 * j + h], a1 = x1[2 * j + h];
                 ct_a[8 * h] = a0.x; ct_a[8 * h + 1] = a0.z; ct_a[8 * h + 2] = a0.y; ct_a[8 * h + 3] = a0.w;
                 ct_a[8 * h + 4] = a1.x; ct_a[8 * h + 5] = a1.z; ct_a[8 * h + 6] = a1.y; ct_a[8 * h + 7] = a1.w;
             }
