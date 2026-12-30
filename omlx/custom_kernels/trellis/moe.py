@@ -11,6 +11,10 @@ contributions in slot order. With router logits instead of expert indices,
 ``gate_up`` also selects the top-k experts: one threadgroup per row stores the
 selection and its scores for ``down``, and every expert threadgroup recomputes
 the expert it serves.
+``decode_batch`` reads an expert that several rows picked once for up to
+``BATCH_ROWS`` of them. It rotates the inputs and applies the output rotations
+in launches of their own, so a decode threadgroup is one simdgroup on one tile
+row.
 Prefill rotates each token row once, sorts the (token, expert) pairs by expert,
 and runs one gather GEMM each for gate+up (reading token rows through the
 sorted pairs) and down over tiles of one expert's rows; the shared expert is
@@ -34,6 +38,9 @@ from . import codes, gemm, gemv
 
 DECODE_ROWS = 64
 NAX_DECODE_ROWS = 32
+# With 5 or more, the batch decode kernel returns wrong rows on macOS 27.2 (M5 Ultra).
+# Shader validation reports no bad access. The cause is unknown.
+BATCH_ROWS = 3
 
 
 def decode_rows() -> int:
@@ -718,6 +725,181 @@ PREFILL_COMBINE = r"""
     y[i + 3] = bfloat(a.w);
 """
 
+BATCH_PICKS = r"""
+    const int own = int(thread_position_in_grid.x);
+    device int* pick = picks + own * (MR + 1);
+    int before = 0, n = 0;
+    for (int p = 0; p < int(mrows[0]) * TOPK && n < MR; ++p) {
+        if (idx[p] != idx[own]) continue;
+        if (p < own) ++before;
+        else pick[++n] = p;
+    }
+    pick[0] = before % MR == 0 ? n : 0;
+"""
+
+BATCH_ROTATE_X = (
+    r"""
+    const int row = tg / NSPLIT, split = tg % NSPLIT;
+    const auto isp = isg;
+    const device bfloat* xp0 = x + size_t(row) * K;
+    if (split == 0) {
+"""
+    + SHGATE.replace("x + size_t(tg) * K", "xp0").replace(
+        "y[size_t(M) * NSEL * NSPLIT * N + tg]", "sgl[row]"
+    )
+    + "    }\n"
+)
+
+BATCH_ROTATE_H = r"""
+    const int row = tg / NSPLIT / NSEL, s = tg / NSPLIT % NSEL, split = tg % NSPLIT;
+    const device uint* isp = isx + size_t(s == TOPK ? uint(NE) : idx[row * TOPK + s]) * (K / 32);
+"""
+
+BATCH_ROTATE_OUT = r"""
+    for (int i = int(tid); i < KR; i += T) rot[size_t(tg) * KR + i] = xh[i];
+    if (tid == 0) rotsum[tg] = xsum_t;
+"""
+
+BATCH_DECODE = r"""
+    constexpr int W4 = W / 4, NB = W4 - 4, NSPLIT = K / KR, MI = (KR + 511) / 512;
+    constexpr int PARTS = SHARED ? 4 : 1;
+    #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
+    const uint lane = thread_index_in_simdgroup;
+    const bool g4 = (lane & 16u) != 0u, g3 = (lane & 8u) != 0u;
+    const int M = int(mrows[0]);
+    const int units = SHARED ? (M + MR - 1) / MR : M * TOPK;
+    const int unit = int(threadgroup_position_in_grid.x) % units;
+    const int rest = int(threadgroup_position_in_grid.x) / units;
+    const int split = rest / PARTS % NSPLIT, R = rest / PARTS / NSPLIT;
+    const int it0 = rest % PARTS * (4 / PARTS) * MI, it1 = it0 + 4 / PARTS * MI;
+    const device int* pick = picks + unit * (MR + 1);
+    const int n = SHARED ? min(MR, M - unit * MR) : pick[0];
+    if (n == 0) return;
+    int in[MR], out[MR];
+    for (int mt = 0; mt < n; ++mt) {
+        const int p = SHARED ? unit * MR + mt : pick[1 + mt];
+        const int row = SHARED ? p : p / TOPK, s = SHARED ? TOPK : p % TOPK;
+        in[mt] = (DN ? row * NSEL + s : row) * NSPLIT + split;
+        out[mt] = p * NSPLIT + split;
+    }
+    const uint e = SHARED ? 0u : idx[unit];
+    const device float* rsp = rs + size_t(SHARED ? uint(NE) : e) * N + R * 16;
+    const device uint4* tbase = (const device uint4*)w + (size_t(e) * (N / 16) + R) * (size_t(K / 16) * W4) + (split * KR >> 9) * (W4 * 32) + lane;
+    uint4 cn = uint4(0u);
+    uint pn = 0u, en[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    #define FETCH(next) { \
+        const int g1 = (next) / MI, m1 = (next) % MI; \
+        const int gw = REM > 0 && m1 == MI - 1 ? REM : 32; \
+        if (gw == 32 || int(lane) < REM) { \
+            const device uint4* tp = tbase + m1 * (W4 * 32); \
+            cn = tp[g1 * gw]; \
+            pn = NB > 0 ? BWORDG(tp, g1 == 0 ? 4 * NB - 1 : NB * g1 - 1, gw) : tp[((g1 + 3) & 3) * gw].w; \
+            for (int i = 0; i < NB; ++i) en[i] = BWORDG(tp, NB * g1 + i, gw); \
+        } \
+    }
+    FETCH(it0)
+"""
+
+BATCH_DECODE_ROWS = (
+    r"""
+    if (n == ROWS) {
+        constexpr int MT = ROWS;
+        float a4[MT * 4];
+        #pragma unroll
+        for (int i = 0; i < MT * 4; ++i) a4[i] = 0.0f;
+        for (int it = it0; it < it1; ++it) {
+            const int g = it / MI, m = it % MI;
+            const uint4 c = cn;
+            const uint pv = pn;
+            uint e[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) e[i] = en[i];
+            if (it + 1 < it1) FETCH(it + 1)
+            if (REM == 0 || m != MI - 1 || int(lane) < REM) {
+                metal::conditional_t<MT == 1, float, half> xv[MT * 16];
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const device uint4* xq = (const device uint4*)(rot + size_t(in[mt]) * KR + 16 * (32 * m + int(lane)));
+                    const uint4 h0 = xq[0], h1 = xq[1];
+                    const uint hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const half2 hv = as_type<half2>(hw[j]);
+                        xv[mt * 16 + 2 * j] = hv.x;
+                        xv[mt * 16 + 2 * j + 1] = hv.y;
+                    }
+                }
+                group_fma(pv, c, e, xv, a4);
+            }
+            if (m != MI - 1) continue;
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+"""
+    + gemv.replace_once(
+        gemv.REDUCE_QUADS,
+        "zp[ZROW * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;",
+        """{
+                    const int o = 4 * g + int(lane >> 3);
+                    z[size_t(out[mt]) * N + R * 16 + o] = (64.0f * r1 * 16777216.0f - CENTRE * rotsum[in[mt]]) * rsp[o];
+                }""",
+    ).replace("ACC", "mt * 4")
+    + r"""
+            }
+        }
+    }
+"""
+)
+
+BATCH_SLOT = r"""
+        const device float* zq = (s == TOPK ? zsh + size_t(row) * NSPLIT * N : z + (size_t(row) * TOPK + s) * NSPLIT * N) + row0;
+        const uint ei = s == TOPK ? uint(NE) : idx[row * TOPK + s];
+        const uint sbb = (os[size_t(ei) * (N / 32) + (row0 >> 5)] >> (row0 & 31)) & 15u;
+        for (int split = 0; split < NSPLIT; ++split) {
+            float v[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) v[q] = zq[size_t(split) * N + q];
+            fwht128_simd(v, lane);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) v[q] = ((sbb >> q) & 1u) ? -v[q] : v[q];
+"""
+
+BATCH_PARTS = (
+    r"""
+    const uint lane = thread_index_in_simdgroup;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int row0 = tg % (N / 128) * 128 + 4 * int(lane);
+    const int row = tg / (N / 128) / NSEL, s = tg / (N / 128) % NSEL;
+    float4 a = float4(0.0f);
+"""
+    + BATCH_SLOT
+    + r"""
+            a += float4(v[0], v[1], v[2], v[3]);
+        }
+    *((device float4*)(y + (size_t(row) * NSEL + s) * N + row0)) = a;
+"""
+)
+
+BATCH_SUM = (
+    r"""
+    const uint lane = thread_index_in_simdgroup;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int row0 = tg % (N / 128) * 128 + 4 * int(lane);
+    const int row = tg / (N / 128);
+    float4 a = float4(0.0f);
+    for (int s = 0; s < NSEL; ++s) {
+        const float wgt = s == TOPK ? 1.0f / (1.0f + metal::precise::exp(-sgl[row])) : float(scores[row * TOPK + s]);
+"""
+    + BATCH_SLOT
+    + r"""
+            const float4 c = float4(v[0], v[1], v[2], v[3]) * wgt;
+            a += NSPLIT == 1 ? float4(bfloat4(c)) : c;
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) y[size_t(row) * N + row0 + q] = OT(a[q]);
+"""
+)
+
 _KERNELS: dict = {}
 _METAL_TYPE = {mx.bfloat16: "bfloat", mx.float16: "half", mx.float32: "float"}
 
@@ -960,6 +1142,42 @@ def _act_rotate_kernel(activation: tuple, kind: str):
         output_names=["y", "xsumo"],
         header=codes.HELPERS + _activation(activation),
         source=_gate_up_reads(source[kind], activation),
+    )
+
+
+@cache
+def _batch_rotate_kernel(gu: bool, small: bool, activation: tuple):
+    if gu:
+        select, inputs = BATCH_ROTATE_X, ["x", "isg", "gw", "mrows"]
+        rot = GU_ROT_SMALL if small else GU_ROT_HEAD + FWHT_TAIL
+    else:
+        select, inputs = BATCH_ROTATE_H, ["h", "idx", "isx", "mrows"]
+        rot = DN_ROT_SMALL if small else DN_ROT_HEAD + FWHT_TAIL
+    k0 = SELECT[SELECT.index("    const int k0") : SELECT.index("    const int tr")]
+    tag = "_".join(str(v).replace(".", "p") for v in activation)
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_moe_batch_rotate_{'x' if gu else 'h'}_{tag}{'_s' if small else ''}",
+        input_names=inputs,
+        output_names=["rot", "rotsum"] + ["sgl"] * gu,
+        header=codes.HELPERS + _activation(activation),
+        source=_gate_up_reads(HEAD + select + k0 + rot + BATCH_ROTATE_OUT, activation),
+    )
+
+
+@cache
+def _batch_decode_kernel(code: str):
+    header, source = codes.HELPERS, BATCH_DECODE
+    for rows in range(1, BATCH_ROWS + 1):
+        name = f"group_fma{rows}("
+        header += codes.group_fma(code, rows).replace("group_fma(", name) + "\n"
+        body = BATCH_DECODE_ROWS.replace("group_fma(", name)
+        source += re.sub(r"\bROWS\b", str(rows), body)
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_moe_batch_decode_{code}",
+        input_names=["w", "rs", "rot", "rotsum", "idx", "picks", "mrows"],
+        output_names=["z"],
+        header=header,
+        source=source.replace("CENTRE", codes.centre_literal(code)),
     )
 
 
@@ -1255,6 +1473,115 @@ class MoEBlock:
         contributions."""
         (parts,) = self._gate_up(x, inds)
         return self._summed(x, parts, inds, scores, residual, dtype)
+
+    def _batch_launch(self, down, rot, rotsum, inds, picks, rows) -> list[mx.array]:
+        if down:
+            k, kr, n, rs = self.inter, self.kr_dn, self.hidden, self.rs_dn
+            shared, routed = self.wsh_dn, self.v_dn
+        else:
+            k, kr, n, rs = self.hidden, self.kr, self.n_gu, self.rs_gu
+            shared, routed = self.wsh_gu, self.v_gu
+        outputs = []
+        for words, code, sh, slots, tasks in (
+            (shared, self.shared_code, 1, rows, -(-rows // BATCH_ROWS) * 4),
+            (routed, self.code, 0, rows * self.top_k, rows * self.top_k),
+        ):
+            outputs += _batch_decode_kernel(code)(
+                inputs=[words, rs, rot, rotsum, inds, picks, gemv.int_input(rows)],
+                template=[
+                    ("K", k),
+                    ("KR", kr),
+                    ("REM", k // 16 % 32),
+                    ("N", n),
+                    ("W", codes.SPEC[code]["W"]),
+                    ("NSEL", self.nsel),
+                    ("TOPK", self.top_k),
+                    ("NE", self.n_experts),
+                    ("MR", BATCH_ROWS),
+                    ("SHARED", sh),
+                    ("DN", int(down)),
+                ],
+                grid=(tasks * (k // kr) * (n // 16) * 32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(slots * (k // kr) * n,)],
+                output_dtypes=[mx.float32],
+            )
+        return outputs
+
+    def decode_batch(self, x, inds, scores):
+        """``self(x, inds, scores)`` for a block with a shared expert, bit for bit.
+
+        Up to ``decode_rows()`` rows read and decode an expert they share together."""
+        h, rows = self.hidden, x.size // self.hidden
+        if not 1 < rows <= decode_rows():
+            return self(x, inds, scores)
+        dtype, count = x.dtype, gemv.int_input(rows)
+        x, scores = x.astype(mx.bfloat16), scores.astype(mx.bfloat16)
+        slots, picked = rows * self.nsel, rows * self.top_k
+        split_gu, split_dn = h // self.kr, self.inter // self.kr_dn
+        select = [("NSEL", self.nsel), ("TOPK", self.top_k), ("NE", self.n_experts)]
+        (picks,) = _kernel(
+            "omlx_trellis_moe_batch_picks",
+            input_names=["idx", "mrows"],
+            output_names=["picks"],
+            source=BATCH_PICKS,
+        )(
+            inputs=[inds, count],
+            template=[("TOPK", self.top_k), ("MR", BATCH_ROWS)],
+            grid=(picked, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(picked * (BATCH_ROWS + 1),)],
+            output_dtypes=[mx.int32],
+        )
+        rot, rotsum, sgl = _batch_rotate_kernel(
+            True, self.rot_gu < 512, self.activation
+        )(
+            inputs=[x, self.isg, self.gw, count],
+            template=self._tmpl_gu,
+            grid=(rows * split_gu * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(rows * h,), (rows * split_gu,), (rows,)],
+            output_dtypes=[mx.float16, mx.float32, mx.float32],
+        )
+        zsh, z = self._batch_launch(False, rot, rotsum, inds, picks, rows)
+        (parts,) = _kernel(
+            "omlx_trellis_moe_batch_parts",
+            input_names=["zsh", "z", "os", "idx"],
+            output_names=["y"],
+            header=codes.HELPERS,
+            source=BATCH_PARTS,
+        )(
+            inputs=[zsh, z, self.osd_gu, inds],
+            template=[("N", self.n_gu), ("NSPLIT", split_gu)] + select,
+            grid=(slots * self.n_gu // 4, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(slots * self.n_gu,)],
+            output_dtypes=[mx.float32],
+        )
+        rot, rotsum = _batch_rotate_kernel(False, self.rot_dn < 512, self.activation)(
+            inputs=[parts, inds, self.isd_dn, count],
+            template=self._tmpl(self.inter, self.kr_dn, self.rot_dn, h) + [("NSPG", 1)],
+            grid=(slots * split_dn * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(slots * self.inter,), (slots * split_dn,)],
+            output_dtypes=[mx.float16, mx.float32],
+        )
+        zsh, z = self._batch_launch(True, rot, rotsum, inds, picks, rows)
+        (y,) = _kernel(
+            "omlx_trellis_moe_batch_sum",
+            input_names=["zsh", "z", "os", "idx", "scores", "sgl"],
+            output_names=["y"],
+            header=codes.HELPERS,
+            source=BATCH_SUM,
+        )(
+            inputs=[zsh, z, self.osd_dn, inds, scores, sgl],
+            template=[("N", h), ("NSPLIT", split_dn), ("OT", dtype)] + select,
+            grid=(rows * h // 4, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[dtype],
+        )
+        return y
 
     def routed(self, x, logits, residual):
         """``residual + moe(x)`` for bf16 rows ``x`` [..., hidden] (at most

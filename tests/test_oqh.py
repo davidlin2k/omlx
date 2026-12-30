@@ -1984,6 +1984,48 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
+@pytest.mark.parametrize(
+    "picks",
+    [
+        [[0, 1], [2, 3], [4, 5], [6, 7]],
+        [[0, 1], [1, 2], [3, 0], [2, 1], [5, 4], [1, 6], [7, 1], [0, 5]],
+        [[0, 1], [1, 0], [1, 0], [0, 1], [0, 1], [1, 0], [0, 1], [1, 0]],
+    ],
+    ids=["none", "some", "all"],
+)
+def test_trellis_moe_rows_that_share_experts_match_one_row_decode(picks):
+    rng = np.random.default_rng(31)
+    hidden, inter = 1536, 768
+    isign = _sign_bits(rng, hidden)
+    names = ("tq_words", "tq_rscale", "tq_osign")
+    shared_gu = _trellis_matrix(rng, "t6", 2 * inter, hidden, isign)[0]
+    shared_dn = _trellis_matrix(rng, "t6", hidden, inter)[0]
+    block = moe_kernels.MoEBlock(
+        "t3",
+        "t6",
+        hidden,
+        inter,
+        2,
+        _stacked(_trellis_experts(rng, "t3", 2 * inter, hidden, isign)[0]),
+        _stacked(_trellis_experts(rng, "t3", hidden, inter)[0]),
+        moe_kernels.Shared(
+            *(mx.array(shared_gu[n].reshape(-1)) for n in names),
+            *(mx.array(shared_dn[n].reshape(-1)) for n in (*names, "tq_isign")),
+            mx.array(rng.normal(0, 0.05, (1, hidden)), mx.bfloat16),
+        ),
+        ("silu", 10.0),
+    )
+    inds = mx.array(picks, dtype=mx.uint32)
+    x = mx.array(rng.normal(0, 1, (len(picks), hidden)), mx.bfloat16)
+    scores = mx.array(rng.uniform(0.1, 1, inds.shape), mx.float32)
+    want = mx.concatenate(
+        [block(x[i : i + 1], inds[i : i + 1], scores[i : i + 1]) for i in range(len(x))]
+    )
+    for rows in range(2, len(picks) + 1):
+        got = block.decode_batch(x[:rows], inds[:rows], scores[:rows])
+        assert mx.array_equal(got, want[:rows]).item(), rows
+
+
 def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
     rng = np.random.default_rng(29)
     moe, _, hidden = _routed_trellis_moe(rng)

@@ -297,7 +297,9 @@ def _ffn_nb(blk, normed, c, tiles, beside=()):
     x, xq = _norm_quant(*normed)
     if isinstance(blk.ffn.experts, TrellisExperts):
         idx, w = DM.route(blk.ffn, x, c)
-        f, routed = blk.ffn.trellis_block()(x, idx, w), None
+        block = blk.ffn.trellis_block()
+        decode = block if blk.ffn.experts.offloaded else block.decode_batch
+        f, routed = decode(x, idx, w), None
     else:
         # mlx: a launch waits for the whole command buffer that made its input.
         own_xq = _norm_quant(*normed)[1]
