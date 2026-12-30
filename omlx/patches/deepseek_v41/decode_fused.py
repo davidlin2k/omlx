@@ -143,7 +143,11 @@ def hand_on(residual, shape, shared, c):
 def submit(h, pre, shared):
     """Start a finished layer on the GPU: (h, pre), or what the next fused block reads."""
     held = residual_of(h, shared)
-    mx.async_eval(h, pre) if held is None else mx.async_eval([a for a in reversed(held) if a is not None])
+    if held is None:
+        return mx.async_eval(h, pre)
+    res, coef, out, routed = held
+    # mlx launches the inputs of the first output last: the mix sums then run beside the experts.
+    mx.async_eval([a for a in (coef, routed, out, res) if a is not None])
 
 
 def output_norm(norm, h, pre, shared, c):
@@ -787,16 +791,14 @@ def _turn(norm, residual, c):
 
 
 def _q_kv_mixes(blk, x, xq, h, cos, sin, c, mma, exact):
-    sums, (qr, qrq, packed) = _mix_sums(blk, "attn", c, h), _q_kv_nb(blk.attn, x, xq, cos, sin, c, mma, exact)
-    # mlx: what an output needs is launched by its distance to it, so these run beside wq_a and wq_b.
-    qr, qrq = mx.depends([qr, qrq], sums)
-    coef = _mix_coef(blk, "attn", c, sums)
-    q = mx.depends(_q_nb(blk.attn, qr, qrq, cos, sin, c, mma, exact), coef)
-    return q, qr, packed, coef
+    qr, qrq, packed = _q_kv_nb(blk.attn, x, xq, cos, sin, c, mma, exact)
+    return _q_nb(blk.attn, qr, qrq, cos, sin, c, mma, exact), qr, packed, _mix_sums(blk, "attn", c, h)
 
 
-def _attn_out(blk, oq, h, coef, c, tiles, mma, exact):
+def _attn_out(blk, oq, h, sums, c, tiles, mma, exact):
     att = blk.attn
+    # mlx: what an output needs is launched by its distance to it, so the sums run beside the attention.
+    oq, coef = mx.depends(oq, sums), _mix_coef(blk, "attn", c, sums)
     if isinstance(att.wo_b, TrellisLinear) or blk._tensor_group is not None or not _on_tensor_units(att.wo_b, mma):
         h, y, sums = _expand((h, coef, blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact)), None), c)
         return _normed(blk.ffn_norm, y, sums, c), h
@@ -1079,7 +1081,7 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     exact = getattr(blk, "_omlx_verify_exact", False)
     mx_tiles = DM.use_mma(b_n) or (exact and (together or DN.nax_enabled()))
     cos, sin = _trig(c, bool(ratio), starts, shareds[0])
-    q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, exact)
+    q, qr, packed, sums = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, exact)
     oq = batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, c)
     if oq is None:   # a request still filling its window: per-request attention
         xs, qrs, qs, ps = mx.split(x, b_n), mx.split(qr, b_n), mx.split(q, b_n), mx.split(packed, b_n)
@@ -1087,7 +1089,7 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
         oq = mx.concatenate([attention_core(att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
                                             caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
                              for r in range(b_n)])
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, exact), c, tiles, (b_n, 1), shareds[0])
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, sums, c, tiles, mx_tiles, exact), c, tiles, (b_n, 1), shareds[0])
 
 
 def _ffn_half(blk, normed, h, c, tiles, shape, shared):
@@ -1190,7 +1192,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     mx_tiles = tiles and (b_n > 1 or DN.nax_enabled())
     positions = [s + j for s in starts for j in range(r_n)]
     cos, sin = _trig(c, bool(ratio), positions, shareds[0])
-    q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, True)
+    q, qr, packed, sums = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, True)
     if att._layer in c.index_source_layers:
         # mlx: launches of different command buffers overlap, a barrier stops all of its own.
         mx.async_eval(x, qr, packed)
@@ -1238,7 +1240,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                     )
                     for p, sl in zip(prepared, rows)
                 ], 0)
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, True), c, tiles, (b_n, r_n), shareds[0])
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, sums, c, tiles, mx_tiles, True), c, tiles, (b_n, r_n), shareds[0])
 
 
 def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
@@ -1251,13 +1253,13 @@ def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
     att = blk.attn
     x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
     mma = DM.use_mma(t_n)
-    q, _, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, False)
+    q, _, packed, sums = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, False)
     mx.async_eval(q, packed)
     block = packed.reshape(b_n, r_n, -1)
     win = mx.concatenate([part for b, ring in enumerate(rings) for part in (ring, block[b])])
     span = w + r_n
     oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
-    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, mma, mma, False), c, mma, (b_n, r_n), shared)
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, sums, c, mma, mma, False), c, mma, (b_n, r_n), shared)
 
 
 def supported(blk, c):
@@ -1294,9 +1296,9 @@ def decode_block(blk, h, pre, cache, shared, start, c):
     if getattr(blk, "_omlx_verify_exact", False):
         mma = DN.nax_enabled()
         cos, sin = _trig(c, bool(c.compress_ratios[att._layer]), [start], shared)
-        q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, True)
+        q, qr, packed, sums = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, True)
         oq = attention_core(att, x.reshape(-1), qr.reshape(-1), q, packed, cache, shared, start, cos.reshape(-1), sin.reshape(-1), c)
-        return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, coef, c, True, mma, True), c, True, (1, 1), shared)
+        return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, sums, c, True, mma, True), c, True, (1, 1), shared)
     a = decode_attention(att, x.reshape(-1), xq.reshape(-1), cache, shared, start, c)
     h2, y, sums = _expand((h1, _mixes(blk, "attn", c, h1), blk.sum_ranks(a.reshape(1, -1)), None), c)
     normed = _normed(blk.ffn_norm, y, sums, c)
