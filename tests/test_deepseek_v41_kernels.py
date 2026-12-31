@@ -514,6 +514,7 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
     record(kernels, "_topk_kernel")
     record(kernels, "_topk_merge_kernel")
     record(activation, "_kernel")
+    record(activation, "_rope_kernel")
     record(hyper_connection, "_sinkhorn_kernel")
     record(hyper_connection, "_post_kernel")
     record(routing, "_kernel")
@@ -530,6 +531,10 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
         activation.quantize_paired_swiglu_activation(
             mx.concatenate([x, x], -1), None, mx.bfloat16, 0.0
         )
+        turned = x.reshape(1, rows, 2, 64)
+        cos = sin = mx.ones((rows, 16))
+        activation.rope_activation(turned, cos, sin)
+        activation.rope_activation(turned, cos, sin, groups=2)
         comb = mx.softmax(mx.random.normal((1, rows, 4, 4)), -1)
         hyper_connection.sinkhorn(comb, 1e-6, 20)
         hyper_connection.fused_hc_post(
@@ -542,7 +547,7 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
         inverse = mx.arange(6 * rows, dtype=mx.uint32)
         assert routing.combine_sorted_experts(routed, inverse, x) is not None
 
-    assert len(templates) == 8
+    assert len(templates) == 10
     assert {key: len(seen) for key, seen in templates.items() if len(seen) != 1} == {}
 
 
