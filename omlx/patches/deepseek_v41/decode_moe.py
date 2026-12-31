@@ -556,8 +556,8 @@ inline void aff_mma16(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 // Top-k of scores + bias with ties to the lower index (any tie order is spec-conformant).
-template <int NE, int K>
-inline void topk_simdgroup(const device float* scores, const device float* bias, threadgroup int* chosen, uint lane) {
+template <int NE, int K, typename S>
+inline void topk_simdgroup(S scores, const device float* bias, threadgroup int* chosen, uint lane) {
     // the K maxima in turn, ties to the lower index; taken experts read as -inf.
     constexpr int PER = (NE + 31) / 32;
     float v[PER];
@@ -629,7 +629,7 @@ _GATE = r"""
 _GATE_QUANT = r"""
     // act_quant(x) for the expert GEMMs: groups of 32, spread over the gate grid.
     const uint group = threadgroup_position_in_grid.x * (TPG / 32) + sgi;
-    for (uint gb = group; gb < uint(NB * (DIM / 32)); gb += NGROUPS_STRIDE) {
+    for (uint gb = group; gb < uint(NB * (DIM / 32)); gb += NTG * (TPG / 32)) {
         const uint b = gb / (DIM / 32), g = gb % (DIM / 32);
         const float v = float(x[b * DIM + g * 32 + lane]);
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
@@ -650,17 +650,31 @@ _GATE_NORMED_X = """
     * (float4(*(const device vec<bfloat16_t, 4>*)(x + (b) * DIM + (k))) * norms[b])))
 """
 
+_ROUTE_SCORES = """
+    device coherent(device) float* scores = (device coherent(device) float*)gate_scores;
+"""
+# The threadgroup that finishes last sees every score and routes all rows, a simdgroup each.
 _ROUTE = r"""
-    threadgroup int chosen[TOPK];
-    const uint tid = thread_index_in_threadgroup, b = threadgroup_position_in_grid.y;
-    const device float* sc = scores + b * NE;
-    topk_select<NE, TOPK>(sc, bias, chosen, tid);
-    if (tid == 0) {
+    threadgroup uint before;
+    threadgroup int chosen[NB * TOPK];
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (sgi == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        if (lane == 0) before = atomic_fetch_add_explicit((device atomic_uint*)finished, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (before != uint(NTG - 1)) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    for (uint b = sgi; b < NB; b += TPG / 32) {
+        const auto sc = scores + b * NE;
+        threadgroup int* own = chosen + b * TOPK;
+        topk_simdgroup<NE, TOPK>(sc, bias, own, lane);
+        if (lane != 0) continue;
         float wsum = 0.0f;
-        for (int j = 0; j < TOPK; ++j) wsum += sc[chosen[j]];
+        for (int j = 0; j < TOPK; ++j) wsum += sc[own[j]];
         for (int j = 0; j < TOPK; ++j) {
-            out_idx[b * TOPK + j] = uint(chosen[j]);
-            out_w[b * TOPK + j] = sc[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+            out_idx[b * TOPK + j] = uint(own[j]);
+            out_w[b * TOPK + j] = sc[own[j]] / (wsum + 1e-20f) * route_scale[0];
         }
     }
 """
@@ -1233,39 +1247,46 @@ def _gate_kernel(normed=False):
                                 output_names=["scores", "xq"], source=_GATE + _GATE_QUANT, header=_HEADER + _GATE_X)
 
 
-def _gate(moe, x, config, xq_dtype=mx.float32):
-    """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
-    normed = isinstance(x, tuple)
-    nb, dim, ne = (x[0] if normed else x).shape[0], config.dim, config.n_routed_experts
-    tpg = 256
+def _gate_launch(kernel, moe, x, config, inputs=(), template=(), **outputs):
+    """A launch of _GATE for the rows of x (its first inputs), with what the kernel adds to it."""
+    dim, ne, tpg = config.dim, config.n_routed_experts, 256
     ks = next(k for k in (4, 2, 1) if dim % (256 * k) == 0)
     rows = tpg // 32 // ks
     n_tg = (ne + rows - 1) // rows
-    return _gate_kernel(normed)(
-        inputs=[*(x if normed else (x,)), moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),))],
-        template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
-                  ("NB", nb)],
-        grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
-        output_shapes=[(nb * ne,), (nb * dim,)][: 2 - normed], output_dtypes=[mx.float32, xq_dtype][: 2 - normed])
+    return kernel(
+        inputs=[*x, moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),)), *inputs],
+        template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NTG", n_tg), ("NB", x[0].shape[0]), *template],
+        grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1), **outputs)
+
+
+def _gate(moe, x, config, xq_dtype=mx.float32):
+    """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
+    normed = isinstance(x, tuple)
+    x = x if normed else (x,)
+    nb = x[0].shape[0]
+    return _gate_launch(
+        _gate_kernel(normed), moe, x, config,
+        output_shapes=[(nb * config.n_routed_experts,), (nb * config.dim,)][: 2 - normed],
+        output_dtypes=[mx.float32, xq_dtype][: 2 - normed])
 
 
 @cache
 def _route_kernel():
-    return mx.fast.metal_kernel(name="v41_decode_moe_route", input_names=["scores", "bias", "route_scale"],
-                                output_names=["out_idx", "out_w"], source=_ROUTE, header=_HEADER)
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_route", input_names=["x", "w", "temp", "bias", "route_scale"],
+        output_names=["gate_scores", "finished", "out_idx", "out_w"],
+        source=_ROUTE_SCORES + _GATE + _ROUTE, header=_HEADER + _GATE_X)
 
 
 def route(moe, x, config):
-    """Routes of x [NB, dim] bf16, or of its (y, sums, norm weight, eps), with the fused
-    kernels' scores and top-k: expert indices [NB, TOPK] uint32 and routing weights
-    [NB, TOPK] fp32, as _UP derives them."""
-    nb, ne, topk = (x[0] if isinstance(x, tuple) else x).shape[0], config.n_routed_experts, config.n_activated_experts
-    scores = _gate(moe, x, config)[0]
-    return _route_kernel()(
-        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
-        template=[("NE", ne), ("TOPK", topk)],
-        grid=(32, nb, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(nb, topk), (nb, topk)], output_dtypes=[mx.uint32, mx.float32])
+    """Routes of x [NB, dim] bf16 with the fused kernels' scores and top-k: expert indices
+    [NB, TOPK] uint32 and routing weights [NB, TOPK] fp32, as _UP derives them."""
+    nb, ne, topk = x.shape[0], config.n_routed_experts, config.n_activated_experts
+    return _gate_launch(
+        _route_kernel(), moe, (x,), config, [moe.gate.routing_bias(), _const((config.route_scale,))],
+        [("TOPK", topk)], init_value=0,
+        output_shapes=[(nb * ne,), (1,), (nb, topk), (nb, topk)],
+        output_dtypes=[mx.float32, mx.uint32, mx.uint32, mx.float32])[2:]
 
 
 @cache

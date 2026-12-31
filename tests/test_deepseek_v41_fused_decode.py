@@ -1916,6 +1916,27 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     assert float(mx.mean(mx.abs(y_part_nax.astype(mx.float32) - y_part_ref.astype(mx.float32))).item()) < 5e-4
 
 
+@pytest.mark.parametrize("dim", [1024, 5120])
+def test_stream_step_and_norm_in_one_launch_match_a_launch_for_each(dim):
+    n, c = 3, SimpleNamespace(dim=dim, hc_mult=4, norm_eps=1e-20)
+    rng = np.random.default_rng(6)
+    draw = lambda *shape: mx.array(rng.normal(0, 1, shape).astype(np.float32))
+    norm = SimpleNamespace(weight=(1 + 0.1 * draw(dim)).astype(mx.bfloat16))
+    res, out = draw(n, 4 * dim).astype(mx.bfloat16), draw(n, dim).astype(mx.bfloat16)
+    for residual in [
+        (res, draw(n, 4), None, None),
+        (res, draw(n, 24), out, None),
+        (res, draw(n, 24), None, draw(n, 2, dim)),
+        (res, draw(n, 24), out, draw(n, dim)),
+    ]:
+        x, xq, h = decode_fused._turn(norm, residual, c)
+        want_h, y, sums = decode_fused._expand(residual, c)
+        want_x, want_xq = decode_fused._norm_quant(*decode_fused._normed(norm, y, sums, c))
+        assert mx.array_equal(h, want_h).item()
+        assert mx.array_equal(x, want_x).item()
+        assert mx.array_equal(xq, want_xq).item()
+
+
 @pytest.mark.parametrize(
     "index_topk,prefill_len",
     [
