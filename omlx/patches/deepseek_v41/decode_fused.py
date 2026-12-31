@@ -141,6 +141,15 @@ def hand_on(residual, shape, shared, c):
     return h, residual[1][:, : c.hc_mult].reshape(*shape, c.hc_mult)
 
 
+def first_rows(ahead, n, cache, shared, c):
+    """decode_block_verify for the first ``n`` tokens of the block whose (residual, window) is ``ahead``."""
+    residual, window = ahead
+    full = window[:, : c.window_size + n]
+    cache[1] = full[:, n:]
+    cache._mtp_verify_state["window"] = full
+    return hand_on(tuple(a if a is None else a[:n] for a in residual), (1, n), shared, c)
+
+
 def submit(h, pre, shared):
     """Start a finished layer on the GPU: (h, pre), or what the next fused block reads."""
     held = residual_of(h, shared)

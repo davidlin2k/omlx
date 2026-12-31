@@ -1432,6 +1432,43 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         h = mx.repeat(self.embed(ids)[..., None, :], self._config.hc_mult, -2)
         return h, mx.broadcast_to((mx.arange(self._config.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
 
+    def dspark_run_ahead(self, cache, tokens):
+        """Start layer 0 for the block ``tokens`` [R] while its drafts are still computed.
+
+        The verify that follows begins with some of them, and a row of a verify block does
+        not depend on the rows after it."""
+        c, first, window = self._config, self.layers[0], cache[0].cache[1]
+        if (
+            self.pipeline_size > 1
+            or first._tensor_group is not None
+            or c.compress_ratios[0]
+            or "engram" in first
+            or window.shape[1] != c.window_size
+            or not self._stages_decode_fused()
+        ):
+            return
+        rows = [item.extract(0) for item in cache]
+        own, shared, state = cache[0].extract(0), {}, {}
+        own._mtp_verify_state = state
+        h, pre = decode_fused.decode_block_verify(
+            first, *self._streams(tokens[None]), own, shared, own.size(), c
+        )
+        decode_fused.submit(h, pre, shared)
+        mx.async_eval(state["window"])
+        made = decode_fused.residual_of(h, shared), state["window"]
+        cache[0].ahead = window, tokens, rows, made
+
+    def _take_ahead(self, cache, ids):
+        """The extracted caches and layer 0 of dspark_run_ahead if it ran on this state of the
+        cache and its block began with the host's ``ids``, else (None, None)."""
+        held, cache[0].ahead = cache[0].ahead, None
+        if held is None:
+            return None, None
+        window, tokens, rows, made = held
+        if window is not cache[0].cache[1] or tokens.tolist()[: len(ids)] != ids.tolist():
+            return None, None
+        return rows, made
+
     def _stage_output(self, h, pre, skip_logits, shared):
         """Hand the stage to the next rank, then logits from rank 0's hidden."""
         if self.pipeline_rank != 0:
@@ -2148,9 +2185,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("DSpark target capture requires an unpadded row")
             if end - begin != len(positions):
                 raise ValueError("Prefill padding must be contiguous")
-            rc = [item.extract(row) for item in cache]
             verify_states = kwargs.get("mtp_verify_states")
             verify = verify_states is not None
+            rc, ahead = self._take_ahead(cache, np.asarray(input_ids)[row]) if verify else (None, None)
+            if rc is None:
+                rc = [item.extract(row) for item in cache]
             ced_chunk = (
                 c.ced_prefill
                 and kwargs.get("_ced_prefill", False)
@@ -2288,7 +2327,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     query_start = start
                     if ced_tail is not None and i > ced_mid:
                         query_start = start + end - begin - h.shape[1]
-                    if i <= ced_mid or not skip_decoder:
+                    if j == 0 and ahead is not None:
+                        h, pre = decode_fused.first_rows(ahead, end - begin, rc[0], shared, c)
+                    elif i <= ced_mid or not skip_decoder:
                         above = stage[j + 1][1] if j + 1 < len(stage) else None
                         h, pre = layer(
                             h,

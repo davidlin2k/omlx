@@ -747,6 +747,42 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
 
 
+@pytest.mark.parametrize("rows", [1, 3, 6])
+def test_verify_takes_layer_0_from_a_longer_block_run_ahead(monkeypatch, rows):
+    model = verify_exact(build(fmt="trellis", vocab_size=4096))
+    rng = np.random.default_rng(41)
+    prompt, block = (rng.integers(3, 60, n).tolist() for n in (11, 6))
+    layers = []
+    real = decode_fused.decode_block_verify
+    monkeypatch.setattr(decode_fused, "decode_block_verify", lambda blk, *a: (layers.append(blk), real(blk, *a))[1])
+
+    def verified(tokens, ahead=None, moved=()):
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt]), cache=cache))
+        if ahead is not None:
+            model.dspark_run_ahead(cache, mx.array(ahead, mx.uint32))
+        for token in moved:
+            mx.eval(model(mx.array([[token]]), cache=cache))
+        layers.clear()
+        logits = model(mx.array([tokens]), cache=cache, n_confirmed=1)
+        ran = len(layers)
+        assert model.mtp_partial_rollback(cache, rows // 2, rows - 1)
+        return [logits, model(mx.array([[7]]), cache=cache), *(item.cache[1] for item in cache)], ran
+
+    def same(a, b):
+        return all(mx.array_equal(x, y).item() for x, y in zip(a, b, strict=True))
+
+    want, every = verified(block[:rows])
+    got, ran = verified(block[:rows], ahead=block)
+    assert same(got, want) and ran == every - 1
+    # Other tokens than the block's, or a cache that has moved on, run the layer themselves.
+    got, ran = verified(block[:rows], ahead=block[::-1])
+    assert same(got, want) and ran == every
+    want, _ = verified(block[:rows], moved=block[:1])
+    got, ran = verified(block[:rows], ahead=block, moved=block[:1])
+    assert same(got, want) and ran == every
+
+
 @pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
 def test_requests_verified_together_match_their_batched_decode(fmt):
     """mtp_verify_rows gives each request bit for bit the logits that decoding the same

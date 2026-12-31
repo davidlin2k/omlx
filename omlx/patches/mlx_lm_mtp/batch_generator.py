@@ -3620,7 +3620,11 @@ def _dspark_next_drafts(
     tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
     state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
-    mx.async_eval(state.drafts, tops)
+    block = mx.concatenate([anchor.reshape(1), state.drafts])
+    mx.async_eval(block, state.drafts, tops)
+    run_ahead = getattr(host, "dspark_run_ahead", None)
+    if run_ahead is not None and state.verifies_alone:
+        run_ahead(gen_batch.prompt_cache, block)
 
 
 def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None) -> None:

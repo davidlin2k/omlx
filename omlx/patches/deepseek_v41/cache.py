@@ -26,6 +26,7 @@ class DeepseekV41Cache(ArraysCache):
     def __init__(self, compress_ratio=0):
         self._rows = None
         self._dense = None
+        self.ahead = None  # LanguageModel.dspark_run_ahead; it holds this state's arrays
         self._lp = None    # host mirror of left_padding (row-backed batches)
         self._len = None   # host mirror of lengths (row-backed batches)
         super().__init__(7)
@@ -42,10 +43,12 @@ class DeepseekV41Cache(ArraysCache):
 
     @cache.setter
     def cache(self, value):
+        self.ahead = None
         self._rows = None
         self._dense = value
 
     def __setitem__(self, idx, value):
+        self.ahead = None
         if self._rows is not None:
             if any(row.has_pending() for row in self._rows) and len(self._rows) > 1:
                 # The dense layout has no per-row replay slots.
