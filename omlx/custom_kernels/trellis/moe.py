@@ -677,7 +677,8 @@ GEMM_NAX = r"""
         #pragma unroll
         for (int i = 0; i < 8; ++i) e[i] = i < NB ? BWORDG(tp, NB * dg + i, gw) : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        group_store(pv, c, e, Ws + (16 * dtr + 4 * dg) * BKP + 16 * dtc);
+        // Metal: always taken, but without this branch the compiler makes the loop slower.
+        if (lid < 128) group_store(pv, c, e, Ws + (16 * dtr + 4 * dg) * BKP + 16 * dtc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(tm) >= len) continue;
         OMLX_NAX_NO_UNROLL
@@ -1143,9 +1144,7 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool, a8: bool = False):
     def store(name):
         if a8:
             return codes.group_to_bytes(name, 72)
-        # Metal: 64-row tiles run 9% slower with all 16 quads of t3 unrolled.
-        looped = nax and name == "t3"
-        return codes.group_to_threadgroup(name, 72 if nax else 40, not nax, looped)
+        return codes.group_to_threadgroup(name, 72 if nax else 40, not nax)
 
     header = (NAX_TILE_HEADER if nax else "") + codes.HELPERS + store(code)
     source = GEMM_A8 if a8 else GEMM_NAX if nax else GEMM_SIMD
