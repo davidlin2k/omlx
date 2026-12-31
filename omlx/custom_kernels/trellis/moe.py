@@ -46,13 +46,20 @@ SHARE_MIN_BYTES = 60_000_000
 SHARE_ROWS = 3
 _SHARED_MATCH: dict[tuple, bool] = {}
 
+# The transforms' factor on a row scale, a literal so that no launch waits for a buffer.
+_NORM = "".join(
+    f"ROT == {rot} ? {(1 / math.sqrt(128) / math.sqrt(rot)).hex()}f : "
+    for rot in (128, 256, 512, 1024, 2048, 4096)
+)
+NORM = f"    constexpr float NORM = {_NORM}0.0f;\n"
+
 
 def decode_rows() -> int:
     """Maximum token rows dispatched to the decode kernel."""
     return NAX_DECODE_ROWS if is_nax_available() else DECODE_ROWS
 
 
-SIZES = r"""
+SIZES = NORM + r"""
     constexpr int TR = 8;
     constexpr int T = 256;
     constexpr int ROWS = 128;
@@ -128,7 +135,7 @@ SELECT = (
     const uint e = sh ? 0u : idx[row * TOPK + s];
     const device uint4* wp = (const device uint4*)(sh ? wsh : w) + size_t(e) * (size_t(N / 16) * (K / 16) * W4);
     const uint ei = sh ? uint(NE) : e;
-    const device float* rsp = rs + size_t(ei) * N;
+    const device float* rsp = sh ? rssh : rs + size_t(e) * N;
     const device uint* osp = os + size_t(ei) * (N / 32);
     ISP_XP
 """
@@ -309,7 +316,7 @@ PRE_Z = r"""
     const int row0 = blk * ROWS + rb;
     float z[4];
     #pragma unroll
-    for (int q = 0; q < 4; ++q) z[q] = (64.0f * zp[rb + q] * 16777216.0f - centre * xsum_t) * rsp[row0 + q];
+    for (int q = 0; q < 4; ++q) z[q] = (64.0f * zp[rb + q] * 16777216.0f - centre * xsum_t) * (rsp[row0 + q] * NORM);
     fwht128_simd(z, lane);
     const uint sbb = (osp[row0 >> 5] >> (row0 & 31)) & 15u;
 """
@@ -421,7 +428,7 @@ STORE_ROTATED = r"""
     if (tid == 0) xsd[tg] = xsum_t;
 """
 
-SHARED_DECODE = r"""
+SHARED_DECODE = NORM + r"""
     constexpr int W4 = W / 4, NB = W4 - 4, NSPLIT = K / KR, MI = (KR + 511) / 512;
     constexpr int PARTS = SH ? 4 : 1;
     #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
@@ -454,7 +461,7 @@ SHARED_DECODE = r"""
         in[mt] = (DN ? row * NSEL + s : row) * NSPLIT + split;
         out[mt] = (SH ? row : row * TOPK + s) * NSPLIT + split;
     }
-    const device float* rsp = rs + size_t(SH ? uint(NE) : e) * N + R * 16;
+    const device float* rsp = rs + size_t(e) * N + R * 16;
     const device uint4* tbase = (const device uint4*)w + (size_t(e) * (N / 16) + R) * (size_t(K / 16) * W4) + (split * KR >> 9) * (W4 * 32) + lane;
     uint4 cn = uint4(0u);
     uint pn = 0u, en[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -511,7 +518,7 @@ SHARED_DECODE_ROWS = (
         "zp[ZROW * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;",
         """{
                     const int o = 4 * g + int(lane >> 3);
-                    z[size_t(out[mt]) * N + R * 16 + o] = (64.0f * r1 * 16777216.0f - CENTRE * xsd[in[mt]]) * rsp[o];
+                    z[size_t(out[mt]) * N + R * 16 + o] = (64.0f * r1 * 16777216.0f - CENTRE * xsd[in[mt]]) * (rsp[o] * NORM);
                 }""",
     ).replace("ACC", "mt * 4")
     + r"""
@@ -673,8 +680,8 @@ GEMM_SIMD = r"""
         const int row = int(sgid) * (BM / 4) + rr;
         const float4 v = *(threadgroup float4*)(Cs + row * BN + 4 * slid);
         const float xr = xsr_t[row];
-        float z[4] = {(v.x - xr) * rsp[y_col + 4 * slid], (v.y - xr) * rsp[y_col + 4 * slid + 1],
-                      (v.z - xr) * rsp[y_col + 4 * slid + 2], (v.w - xr) * rsp[y_col + 4 * slid + 3]};
+        float z[4] = {(v.x - xr) * (rsp[y_col + 4 * slid] * cf[2]), (v.y - xr) * (rsp[y_col + 4 * slid + 1] * cf[2]),
+                      (v.z - xr) * (rsp[y_col + 4 * slid + 2] * cf[2]), (v.w - xr) * (rsp[y_col + 4 * slid + 3] * cf[2])};
         fwht128_simd(z, slid);
         if (row >= len) continue;
         const int p = start + row;
@@ -798,7 +805,7 @@ GEMM_NAX = r"""
                     for (short e = 0; e < 8; ++e) {
                         const short2 sc = BaseNAXFrag::get_coord();
                         const int r = i * 16 + sc.y + (e >> 2) * 8, cc = tn + j * 16 + sc.x + (e & 3);
-                        Cs[r * BN + cc] = (fr[e] - xsr_t[tm + r]) * rsp[y_col + cc];
+                        Cs[r * BN + cc] = (fr[e] - xsr_t[tm + r]) * (rsp[y_col + cc] * cf[2]);
                     }
                 }
             }
@@ -925,7 +932,7 @@ GEMM_A8 = (
     OMLX_NAX_UNROLL
     for (int i = 0; i < 32; ++i) {
         const int r = 16 * (i / 16) + fc.y + 8 * ((i / 4) % 2), cc = tn + 16 * ((i / 8) % 2) + fc.x + i % 4;
-        Cs[r * BN + cc] = (sums[i / 16][i % 16] - xsr_t[r]) * rsp[y_col + cc];
+        Cs[r * BN + cc] = (sums[i / 16][i % 16] - xsr_t[r]) * (rsp[y_col + cc] * cf[2]);
     }
     constexpr int SM = BM, part = 0;
     {
@@ -1240,15 +1247,15 @@ def _decode_kernel(
     header = codes.HELPERS + _activation(activation) + codes.group_fma(code, 1)
     if mixed:
         header += _renamed(codes.group_fma(shared_code, 1), "group_fma")
-    outputs = ["y"]
+    outputs, weights = ["y"], ["w", "rs", "rssh", "os"]
     if mode == "gu":
-        inputs = ["w", "rs", "os", "wsh", "isg", "x", "idx", "gw", "mrows"]
+        inputs = [*weights, "wsh", "isg", "x", "idx", "gw", "mrows"]
     elif mode == "gu_route":
-        inputs = ["w", "rs", "os", "wsh", "isg", "x", "logits", "gw", "mrows"]
+        inputs = [*weights, "wsh", "isg", "x", "logits", "gw", "mrows"]
         outputs += ["inds", "scores"]
         header += TOPK_HEADER
     else:
-        inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
+        inputs = [*weights, "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
@@ -1414,42 +1421,34 @@ class MoEBlock:
             down.isign,
         )
         decode_scale = 1 / math.sqrt(128)
-        rs_gu, rs_dn = [gate_up.rscale.reshape(-1)], [down.rscale.reshape(-1)]
+        self.rs_gu, self.rs_dn = gate_up.rscale, down.rscale
         osd_gu, osd_dn = [self.os_gu.reshape(-1)], [self.os_dn.reshape(-1)]
         isd_dn = [self.is_dn.reshape(-1)]
-        self.prs_gu, self.prs_dn = (
-            gate_up.rscale * decode_scale,
-            down.rscale * decode_scale,
-        )
         if self.has_sh:
             self.wsh_gu, self.wsh_dn = shared.gate_up_words, shared.down_words
             self.ossh_gu, self.ossh_dn = shared.gate_up_osign, shared.down_osign
             self.gw = shared.gate_weight.reshape(-1).astype(mx.bfloat16)
-            rs_gu.append(shared.gate_up_rscale)
-            rs_dn.append(shared.down_rscale)
+            self.rssh_gu, self.rssh_dn = shared.gate_up_rscale, shared.down_rscale
             osd_gu.append(self.ossh_gu)
             osd_dn.append(self.ossh_dn)
             isd_dn.append(shared.down_isign)
-            self.prssh_gu = shared.gate_up_rscale * decode_scale
-            self.prssh_dn = shared.down_rscale * decode_scale
         else:
             self.wsh_gu, self.wsh_dn = self.v_gu, self.v_dn
             self.ossh_gu, self.ossh_dn = self.os_gu, self.os_dn
             self.gw = mx.zeros((1,), dtype=mx.bfloat16)
-            self.prssh_gu, self.prssh_dn = self.prs_gu, self.prs_dn
+            self.rssh_gu, self.rssh_dn = self.rs_gu, self.rs_dn
         weights = [self.v_gu, self.v_dn]
         weights += [self.wsh_gu, self.wsh_dn] if self.has_sh else []
         self._row_bytes = sum(w.nbytes for w in weights)
-        self.rs_gu = mx.concatenate(rs_gu) * (decode_scale / math.sqrt(self.rot_gu))
-        self.rs_dn = mx.concatenate(rs_dn) * (decode_scale / math.sqrt(self.rot_dn))
         self.osd_gu = mx.concatenate(osd_gu)
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
         self.nax = is_nax_available()
         pair = (code, self.shared_code)
         centres = [codes.threadgroup_centre(c, halves=not self.nax) for c in pair]
-        self.cf_prefill = mx.array(centres, dtype=mx.float32)
-        self.cf_a8 = mx.array([codes.CENTRE[c] - 128.0 for c in pair], mx.float32)
+        self.cf_prefill = mx.array([*centres, decode_scale], mx.float32)
+        centres = [codes.CENTRE[c] - 128.0 for c in pair]
+        self.cf_a8 = mx.array([*centres, decode_scale], mx.float32)
         self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, self.n_gu)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
@@ -1469,13 +1468,11 @@ class MoEBlock:
             "gw",
             "rs_gu",
             "rs_dn",
+            "rssh_gu",
+            "rssh_dn",
             "osd_gu",
             "osd_dn",
             "isd_dn",
-            "prs_gu",
-            "prs_dn",
-            "prssh_gu",
-            "prssh_dn",
         )
         for name in names:
             setattr(self, name, mx.contiguous(getattr(self, name)))
@@ -1542,21 +1539,22 @@ class MoEBlock:
     def _shared_launch(self, down, rotated, inds, rows) -> list[mx.array]:
         """The products of the shared expert's rows and of the routed slots, still rotated."""
         if down:
-            k, kr, n, rs = self.inter, self.kr_dn, self.hidden, self.rs_dn
-            words = self.v_dn, self.wsh_dn
+            k, kr, n, rot = self.inter, self.kr_dn, self.hidden, self.rot_dn
+            routed, shared = (self.v_dn, self.rs_dn), (self.wsh_dn, self.rssh_dn)
         else:
-            k, kr, n, rs = self.hidden, self.kr, self.n_gu, self.rs_gu
-            words = self.v_gu, self.wsh_gu
-        kinds = [(words[0], self.code, 0, rows * self.top_k, rows * self.top_k)]
+            k, kr, n, rot = self.hidden, self.kr, self.n_gu, self.rot_gu
+            routed, shared = (self.v_gu, self.rs_gu), (self.wsh_gu, self.rssh_gu)
+        kinds = [(routed, self.code, 0, rows * self.top_k, rows * self.top_k)]
         if self.has_sh:
-            kinds += [(words[1], self.shared_code, 1, rows, -(-rows // SHARE_ROWS) * 4)]
+            kinds += [(shared, self.shared_code, 1, rows, -(-rows // SHARE_ROWS) * 4)]
         outputs = []
-        for w, code, sh, slots, tasks in kinds:
+        for weights, code, sh, slots, tasks in kinds:
             outputs += _shared_decode_kernel(code)(
-                inputs=[w, rs, *rotated, inds, gemv.int_input(rows)],
+                inputs=[*weights, *rotated, inds, gemv.int_input(rows)],
                 template=[
                     ("K", k),
                     ("KR", kr),
+                    ("ROT", rot),
                     ("REM", k // 16 % 32),
                     ("N", n),
                     ("W", codes.SPEC[code]["W"]),
@@ -1643,6 +1641,7 @@ class MoEBlock:
             inputs=[
                 self.v_gu,
                 self.rs_gu,
+                self.rssh_gu,
                 self.osd_gu,
                 self.wsh_gu,
                 self.isg,
@@ -1672,6 +1671,7 @@ class MoEBlock:
             inputs=[
                 self.v_dn,
                 self.rs_dn,
+                self.rssh_dn,
                 self.osd_dn,
                 self.isd_dn,
                 self.wsh_dn,
@@ -1817,8 +1817,8 @@ class MoEBlock:
                 self.wsh_gu,
                 xr,
                 xs,
-                self.prs_gu,
-                self.prssh_gu,
+                self.rs_gu,
+                self.rssh_gu,
                 self.os_gu,
                 self.ossh_gu,
                 cf,
@@ -1871,8 +1871,8 @@ class MoEBlock:
                 self.wsh_dn,
                 hr,
                 hs,
-                self.prs_dn,
-                self.prssh_dn,
+                self.rs_dn,
+                self.rssh_dn,
                 self.os_dn,
                 self.ossh_dn,
                 cf,

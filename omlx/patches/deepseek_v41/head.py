@@ -220,6 +220,12 @@ class PackedHead(nn.Module):
         mx.eval(packed.parameters())
         return packed
 
+    @property
+    def saved_bytes(self):
+        return 2 * self.high.nbytes - sum(
+            part.nbytes for part in (self.high, self.low, self.rare, self.rare_at)
+        )
+
     def __call__(self, x, draft=False):
         rows, width = self.high.shape[0], self.high.shape[1] * 4
         flat = x.reshape(-1, width).astype(mx.bfloat16)

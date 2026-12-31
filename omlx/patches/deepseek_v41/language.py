@@ -36,7 +36,7 @@ from .activation import (
 )
 from .cache import DeepseekV41Cache
 from .engram import Engram, NgramHash, build_compressed_token_map
-from .head import head_logits
+from .head import PackedHead, head_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
@@ -1290,7 +1290,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
     @property
     def repacked_bytes(self):
-        return sum(getattr(layer.attn, "_woa_saved_bytes", 0) for layer in self.layers)
+        head = self.head.saved_bytes if isinstance(self.head, PackedHead) else 0
+        return head + sum(
+            getattr(layer.attn, "_woa_saved_bytes", 0) for layer in self.layers
+        )
 
     def make_cache(self):
         return [

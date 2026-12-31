@@ -1927,6 +1927,17 @@ def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch)
     assert len(reads) == cache.misses * len(cache._writes)
 
 
+def test_trellis_moe_launcher_keeps_no_copy_of_the_row_scales():
+    moe, _, _ = _routed_trellis_moe(np.random.default_rng(3))
+    mx.eval(moe.parameters())
+    mx.synchronize()
+    before = mx.get_active_memory()
+    moe.kernels()
+    mx.synchronize()
+    scales = sum(moe.switch_mlp[p]["tq_rscale"].nbytes for p in moe.switch_mlp)
+    assert mx.get_active_memory() - before < scales
+
+
 def test_trellis_moe_verify_rows_route_like_decode_rows():
     rng = np.random.default_rng(17)
     moe, block, hidden = _routed_trellis_moe(rng)

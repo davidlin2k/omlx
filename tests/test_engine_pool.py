@@ -4686,6 +4686,37 @@ class TestMemorySettleBarrier:
         assert not any(call.args == (0.1,) for call in sleep.call_args_list)
 
     @pytest.mark.asyncio
+    async def test_v41_settle_expects_no_bytes_that_loading_saved(
+        self, pool_with_loaded_model
+    ):
+        gib = 1024**3
+        pool = pool_with_loaded_model
+        entry = pool._entries["model-a"]
+        entry.config_model_type = "deepseek_v41"
+        entry.engine = MagicMock(spec=VLMBatchedEngine)
+        entry.engine.has_active_requests.return_value = False
+        entry.engine._vlm_model = SimpleNamespace(
+            language_model=SimpleNamespace(repacked_bytes=12 * gib)
+        )
+        # 200 GiB of weights, estimated with 5% on top. Loading saved 12 of them.
+        entry.runtime_settle_size = 210 * gib
+        sleeps = []
+
+        async def record_sleep(duration):
+            sleeps.append(duration)
+
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("asyncio.sleep", side_effect=record_sleep),
+        ):
+            mock_mx.get_active_memory.side_effect = [188 * gib, 0, 0]
+            await pool._unload_engine("model-a")
+        assert entry.engine is None
+        assert 0.5 not in sleeps, "the unload waits for memory that was never used"
+
+    @pytest.mark.asyncio
     async def test_settle_bails_when_freed_plateaus_short(
         self, pool_with_loaded_model, caplog
     ):
