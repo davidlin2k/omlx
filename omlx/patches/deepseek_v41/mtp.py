@@ -145,20 +145,22 @@ class DSparkMixin:
     def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth, draft_cache):
         if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
             return None
+        return lambda: self.dspark_queue_blocks([hidden], [row], [anchor], [draft_cache], depth)
 
-        def build():
-            queued = self.mtp[0].queue_block(self, hidden, row, anchor, draft_cache, depth)
-            if queued is None:
-                return None
-            logits, rows = queued
-            object.__setattr__(self, "_dspark_context_rows", rows)
-            return logits
+    def dspark_queue_blocks(self, hiddens, rows, anchors, draft_caches, depth):
+        """The draft logits [B, depth, V] after a verify of B requests whose last committed
+        rows (``rows``, arrays) the host does not know yet, or None where the fused stages do
+        not run. dspark_commit_block then takes each request's rows."""
+        queued = self.mtp[0].queue_blocks(self, hiddens, rows, anchors, draft_caches, depth)
+        if queued is None:
+            return None
+        logits, context = queued
+        object.__setattr__(self, "_dspark_context_rows", context)
+        return logits
 
-        return build
-
-    def dspark_commit_block(self, draft_cache, count):
-        """Append the ``count`` committed rows of the block dspark_prepare_block built."""
-        for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
+    def dspark_commit_block(self, draft_cache, count, request=0):
+        """Append the ``count`` committed rows of the block dspark_queue_blocks built."""
+        for item, rows in zip(draft_cache, self._dspark_context_rows[request], strict=True):
             item.append(rows[:, None, :count])
 
     def dspark_expect(self, cache, token):
@@ -253,6 +255,7 @@ class DSparkMixin:
             for cache in row_caches
         ]
         states = [[{} for _ in cache] for cache in row_caches]
+        blocks = [block[None] for block in blocks]
         logits, hidden = self._forward_verify_batched(
             blocks,
             row_caches,
@@ -260,9 +263,8 @@ class DSparkMixin:
             capture=not getattr(self, "_omlx_mtp_verify_only", False),
         )
         for cache, *stash in zip(row_caches, blocks, snapshots, befores, states):
-            stash[0] = stash[0][None]
             cache[0]._mtp_draft_stash = tuple(stash)
-        ends = list(accumulate(int(block.shape[0]) for block in blocks))[:-1]
+        ends = list(accumulate(block.shape[1] for block in blocks))[:-1]
         return (
             mx.split(logits, ends, axis=1),
             [None] * len(blocks) if hidden is None else mx.split(hidden, ends, axis=1),

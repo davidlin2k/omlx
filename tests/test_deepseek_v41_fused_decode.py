@@ -954,9 +954,9 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
     anchored = []
     real_jobs = batch_generator._dspark_draft_jobs
 
-    def drafted(jobs):
+    def drafted(jobs, queued):
         anchored.extend(int(state.next_main[0]) == int(committed[-1]) for _, state, _, committed, _ in jobs)
-        return real_jobs(jobs)
+        return real_jobs(jobs, queued)
 
     monkeypatch.setattr(batch_generator, "_dspark_draft_jobs", drafted)
     generator = BatchGenerator(
@@ -1099,6 +1099,29 @@ def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
         assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
 
 
+def test_blocks_queued_for_several_requests_match_each_request(monkeypatch):
+    model = _release_drafter(dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    c = model._config
+    rng = np.random.default_rng(13)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    queued, plain, verified = [], [], []
+    for extra, block in ((9, 4), (3, 2)):
+        rows = mx.array(rng.normal(0, 0.5, (1, c.window_size + extra, taps)).astype(np.float32)).astype(mx.bfloat16)
+        verified.append(rows[:, -block:])
+        for caches in (queued, plain):
+            caches.append(model.make_mtp_cache())
+            model.dspark_append_context(rows[:, :-block], caches[-1])
+    accepted, anchors = [2, 0], [mx.array([7]), mx.array([9])]
+    got = model.dspark_queue_blocks(verified, [mx.array([m]) for m in accepted], anchors, queued, 3)
+    for r, m in enumerate(accepted):
+        model.dspark_commit_block(queued[r], m + 1, r)
+        want, _ = model.dspark_forward(verified[r][:, : m + 1], anchors[r][None], plain[r], draft_length=3)
+        assert mx.allclose(got[r : r + 1], want, rtol=1e-2, atol=1e-2)
+        for ring, other in zip(queued[r], plain[r]):
+            assert ring.offset == other.offset
+            assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
+
+
 def test_requests_activate_drafting_in_one_forward(monkeypatch):
     batch_generator.apply()
     model = _dspark_build()
@@ -1208,7 +1231,7 @@ def recorded(self, *a):
     return out
 ClusterMtpSync.share_cycle_result = recorded
 
-def oracle_drafts(jobs):
+def oracle_drafts(jobs, queued):
     # Rank 0 drafts each request's true next tokens, with a wrong last draft every third
     # position, so cycles accept and reject.
     for row, state, _, _, _ in jobs:

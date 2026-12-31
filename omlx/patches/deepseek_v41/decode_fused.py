@@ -626,7 +626,7 @@ def _index_block(idx, x, qr, keys, cache, shared, start, ratio):
     return index_select(scores, c.index_topk, candidates)
 
 
-def _spans(counts):
+def spans(counts):
     """The rows of each request when request r holds counts[r] rows, one after another."""
     return [slice(end - n, end) for end, n in zip(accumulate(counts), counts)]
 
@@ -641,7 +641,7 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, counts, c):
     kv_source, index_source = layer in c.kv_source_layers, layer in c.index_source_layers
     if not (kv_source or index_source):
         return [part for tok in tokens_list for part in tok["block_parts"]]
-    rows = _spans(counts)
+    rows = spans(counts)
     made = [(None, None)] * b_n
     if kv_source:
         proj_all = _compress_proj_nax(att.compressor, x[None])
@@ -1228,7 +1228,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, counts, c):
         oq = _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
     else:
         w = c.window_size
-        rows = _spans(counts)
+        rows = spans(counts)
         # Every request's w kept rows, then its block: token j of a block reads w rows from j + 1.
         win_offs = [r * w + at + 1 for r, sl in enumerate(rows) for at in range(sl.start, sl.stop)]
         all_full = all(

@@ -3450,6 +3450,49 @@ def _dspark_draft_depth(host, state, depth=None):
     return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
 
+def _packet_commit(packet, k, *, greedy):
+    """The accept count of an acceptance packet of ``k`` drafts, and the token after it."""
+    import mlx.core as mx
+
+    m = packet[:1]
+    if greedy:
+        return m, mx.take(packet[1 : k + 2], m)
+    residual = packet[k + 1 : 2 * k + 1]
+    return m, mx.where(
+        m < k,
+        mx.take(residual, mx.minimum(m, k - 1)),
+        packet[2 * k + 1 : 2 * k + 2],
+    )
+
+
+@dataclass(slots=True)
+class _QueuedBlocks:
+    """Draft logits queued behind a verify, for requests that commit ``commits``."""
+
+    logits: Any
+    commits: List[Tuple[int, int]]
+
+
+def _queue_dspark_blocks(host, states, hiddens, commits):
+    """Queue the next blocks of requests verified together, before the host reads their
+    acceptance. ``commits`` holds each one's accept count and next token, as arrays."""
+    import mlx.core as mx
+
+    queue = getattr(host, "dspark_queue_blocks", None)
+    depth = _dspark_draft_depth(host, states[0])
+    if (
+        queue is None
+        or depth <= 0
+        or any(state.copy_drafts or state.depth != states[0].depth for state in states)
+    ):
+        return None
+    rows, anchors = zip(*commits)
+    logits = queue(hiddens, rows, anchors, [state.mtp_cache for state in states], depth)
+    if logits is not None:
+        mx.async_eval(logits)
+    return logits
+
+
 def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, greedy):
     """Queue only the deterministic block. Sampling follows the actual commit."""
     import mlx.core as mx
@@ -3457,16 +3500,7 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
     depth = _dspark_draft_depth(host, state)
     if depth <= 0:
         return None
-    m = packet[:1]
-    if greedy:
-        anchor = mx.take(packet[1 : k + 2], m)
-    else:
-        residual = packet[k + 1 : 2 * k + 1]
-        anchor = mx.where(
-            m < k,
-            mx.take(residual, mx.minimum(m, k - 1)),
-            packet[2 * k + 1 : 2 * k + 2],
-        )
+    m, anchor = _packet_commit(packet, k, greedy=greedy)
     build = prepare(
         gen_batch.prompt_cache, hidden, m, anchor, k, depth, draft_cache=state.mtp_cache
     )
@@ -3574,14 +3608,16 @@ def _dspark_next_drafts(
     mx.async_eval(state.drafts, tops)
 
 
-def _dspark_draft_jobs(jobs: List[tuple]) -> None:
+def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None) -> None:
     """``draft_next`` for several requests' chain jobs (``_run_verify_cycle_chain`` with
-    ``draft_jobs``) on an embedded DSpark host.
+    ``draft_jobs``) on an embedded DSpark host, from their ``queued`` blocks if every
+    request committed what those were drafted for.
     """
     import mlx.core as mx
 
     host = _dspark_host(jobs[0][0].model)
     shared: List[tuple] = []
+    commits: Dict[Any, Tuple[int, int]] = {}
     for gen_batch, state, hidden_rows, committed, prev_buf in jobs:
         if not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
@@ -3599,6 +3635,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
                 state.copy_drafts = True
             continue
         shared.append((gen_batch, state, hidden_rows, committed, prev_buf))
+        commits[state.uid] = len(committed_ids) - 1, committed_ids[-1]
     if not shared:
         return
     depths = {}
@@ -3609,15 +3646,24 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
         anchors = [committed[-1:].reshape(1, 1) for _, _, _, committed, _ in group]
-        hidden = host.dspark_hidden_rows(
-            [hidden_rows for _, _, hidden_rows, _, _ in group],
-            anchors,
-            [state.mtp_cache for _, state, _, _, _ in group],
-            draft_length=depth,
-        )
+        if (
+            queued is not None
+            and queued.logits.shape[1] == depth
+            and queued.commits == [commits[state.uid] for _, state, _, _, _ in group]
+        ):
+            for r, (_, state, _, committed, _) in enumerate(group):
+                host.dspark_commit_block(state.mtp_cache, int(committed.shape[0]), r)
+            logits = queued.logits
+        else:
+            hidden = host.dspark_hidden_rows(
+                [hidden_rows for _, _, hidden_rows, _, _ in group],
+                anchors,
+                [state.mtp_cache for _, state, _, _, _ in group],
+                draft_length=depth,
+            )
+            logits = host.dspark_logits(hidden)
         for _, state, _, committed, _ in group:
             state.hist_offset += int(committed.shape[0])
-        logits = host.dspark_logits(hidden)
         step_logits = getattr(host, "dspark_step_logits", None)
         previous = mx.concatenate([anchor.reshape(1) for anchor in anchors])
         greedy = all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group)

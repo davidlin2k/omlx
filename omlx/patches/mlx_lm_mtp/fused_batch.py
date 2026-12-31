@@ -326,11 +326,13 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     if not host.mtp_verify_rows_ok(caches, sum(int(block.shape[0]) for block in blocks)):
         return False
     started = time.perf_counter()
-    settled = [{}] * len(rows)
+    settled, queued = [{}] * len(rows), None
     if bg._ragged_verify(batch.model):
         logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
         if bg._cluster_mtp(batch.model) is None:
-            settled = _settle_together([row for _, row in rows], states, logits)
+            settled, queued = _settle_together(
+                [row for _, row in rows], states, logits, hidden
+            )
     else:
         logits, hidden, caches = host.mtp_verify_rows(mx.stack(blocks), caches)
         logits, hidden = mx.split(logits, len(rows)), mx.split(hidden, len(rows))
@@ -351,13 +353,15 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
         replacements[index] = row.prompt_cache
         batch._token_context[index] = row._token_context[0]
     if jobs:
-        bg._dspark_draft_jobs(jobs)
+        bg._dspark_draft_jobs(jobs, queued)
     return True
 
 
-def _settle_together(rows, states, logits):
+def _settle_together(rows, states, logits, hiddens):
     """Each request's acceptance packet for ``_run_verify_cycle_chain``, by one host
-    transfer. Empty for a request whose logits processors have to act first."""
+    transfer, and the blocks queued behind them. Empty for a request whose logits
+    processors have to act first."""
+    settled = [{} for _ in rows]
     packets = {}
     for i, (row, state, logit) in enumerate(zip(rows, states, logits)):
         k = int(state.drafts.shape[0])
@@ -372,10 +376,22 @@ def _settle_together(rows, states, logits):
             packets[i] = bg._verify_stochastic_batch(
                 [bg._resolve_sampler(row)], logit, drafts[None], [state.draft_accept_lps]
             )[0][0]
-    settled = [{} for _ in rows]
     if not packets:
-        return settled
-    host, end = mx.concatenate(list(packets.values())).tolist(), 0
+        return settled, None
+    commits = [
+        bg._packet_commit(packet, int(states[i].drafts.shape[0]), greedy=bg._is_greedy(rows[i]))
+        for i, packet in packets.items()
+    ]
+    parts = [part for commit in commits for part in commit]
+    host = mx.concatenate([*packets.values(), *parts])
+    # Queued alone, the packets reach the host before the blocks are drafted.
+    mx.async_eval(host)
+    drafted = None
+    if len(packets) == len(rows):
+        drafted = bg._queue_dspark_blocks(
+            bg._dspark_host(rows[0].model), states, hiddens, commits
+        )
+    host, end = host.tolist(), 0
     for i, packet in packets.items():
         start, end = end, end + packet.size
         if bg._is_greedy(rows[i]):
@@ -388,7 +404,9 @@ def _settle_together(rows, states, logits):
                 states[i].drafts,
                 states[i].draft_accept_lps,
             )
-    return settled
+    if drafted is None:
+        return settled, None
+    return settled, bg._QueuedBlocks(drafted, list(zip(host[end::2], host[end + 1 :: 2])))
 
 
 def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:

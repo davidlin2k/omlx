@@ -18,8 +18,7 @@ from .quantization import pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
-    def context_rows(self, main_x, start):
-        positions = range(start, start + main_x.shape[1])
+    def context_rows(self, main_x, positions):
         kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
         kv = self.wkv(main_x) if kv is None else kv
         return quantize_activation(
@@ -28,7 +27,7 @@ class DSparkAttention(Attention):
 
     def append_context(self, main_x, cache, *, start_offset=None):
         start = cache.offset if start_offset is None else start_offset
-        kv = self.context_rows(main_x, start)
+        kv = self.context_rows(main_x, range(start, start + main_x.shape[1]))
         cache.append(kv[:, None], start_offset=start_offset)
 
     def append_context_rows(self, main_xs, caches):
@@ -179,43 +178,62 @@ class DSparkBlock(Block):
         h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
         return h, fp
 
-    def queue_block(self, model, main_hidden, row, anchor, cache, depth):
-        """proposal_forward for a verify whose last committed row (``row``, an array) the
-        host does not know yet, from the first stage. Returns the draft logits and every
-        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+    def queue_blocks(self, model, main_hiddens, rows, anchors, caches, depth):
+        """proposal_forward from the first stage for requests whose last committed rows
+        (``rows``, arrays) the host does not know yet. Returns the draft logits and, per
+        request, every stage's context rows of its ``main_hiddens``, or None where the fused
+        stages do not run."""
         c = model._config
         ready = all(
             item.keys is not None
             and item.keys.shape[2] == c.window_size
             and decode_fused.supported(stage, stage._config)
+            for cache in caches
             for stage, item in zip(model.mtp, cache)
         )
-        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+        if not (
+            ready
+            and 1 <= depth <= c.dspark_block_size
+            and depth * len(caches) <= decode_fused.MAX_BATCH
+        ):
             return None
-        start, rows = cache[0].offset, main_hidden.shape[1]
+        starts = [cache[0].offset for cache in caches]
+        counts = [hidden.shape[1] for hidden in main_hiddens]
+        owned = decode_fused.spans(counts)
+        main_hidden = mx.concatenate(main_hiddens, axis=1)
         projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
         projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
-        cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
-        at = row + mx.arange(depth)
-        slots = mx.arange(c.window_size)
-        age = (start + row - slots) % c.window_size
-        held = mx.where(age <= row, c.window_size + row - age, slots)
-        context = [stage.attn.context_rows(projected, start) for stage in model.mtp]
+        positions = [p for start, n in zip(starts, counts) for p in range(start, start + n)]
+        context = [stage.attn.context_rows(projected, positions) for stage in model.mtp]
         # mlx: launches of different command buffers overlap, a barrier stops all of its own.
         mx.async_eval(context)
+        slots = mx.arange(c.window_size)
+        cos, sin, held = [], [], []
+        for start, n, row in zip(starts, counts, rows):
+            at = row + mx.arange(depth)
+            trig = decode_fused.draft_trig(c, [start + 1], n + depth - 1)
+            cos.append(trig[0][at])
+            sin.append(trig[1][at])
+            age = (start + row - slots) % c.window_size
+            held.append(mx.where(age <= row, c.window_size + row - age, slots))
+        cos, sin = mx.concatenate(cos), mx.concatenate(sin)
         rings = [
-            pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
-            for item, kv in zip(cache, context)
+            [
+                pack_activation(mx.concatenate([cache[s].keys[0, 0], kv[0, span]]))[index]
+                for cache, span, index in zip(caches, owned, held)
+            ]
+            for s, kv in enumerate(context)
         ]
         mx.async_eval(rings)
-        h, pre = _block_input(model, anchor.reshape(1, 1), depth)
+        h, pre = _block_input(model, mx.concatenate(anchors).reshape(-1, 1), depth)
         shared = {}
         for stage, ring in zip(model.mtp, rings):
             h, pre = decode_fused.draft_block_nb(
-                stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
+                stage, h, pre, ring, cos, sin, stage._config, shared
             )
         normed = decode_fused.output_norm(model.mtp[-1].norm, h, pre, shared, c)
-        return head_logits(model.head, normed, draft=True), context
+        logits = head_logits(model.head, normed, draft=True)
+        return logits, [[kv[:, span] for kv in context] for span in owned]
 
 
 def make_stages(c):

@@ -1639,13 +1639,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         return logits
 
     def _forward_verify_batched(self, blocks, rcs, verify_states, capture):
-        """_forward for several requests' verify blocks (one [R] token array per request, of
+        """_forward for several requests' verify blocks (one [1, R] token array per request, of
         any lengths; rcs / verify_states: each request's caches and per-layer rollback states).
         Each request gets the result of its own verify forward
         (decode_fused.decode_block_verify_nb), with the weights read once for all rows. The
         results hold the blocks one after another in one row: [1, T, ...]."""
         c = self._config
-        counts = [int(block.shape[0]) for block in blocks]
+        counts = [block.shape[1] for block in blocks]
         starts = []
         for rc, states in zip(rcs, verify_states):
             start = rc[0].size()
@@ -1654,7 +1654,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             starts.append(start)
             for item, state in zip(rc, states):
                 item._mtp_verify_state = state
-        ids = mx.concatenate(blocks)[None]
+        ids = mx.concatenate(blocks, axis=1)
         hashes, histories = None, [None] * len(rcs)
         if self._hasher is not None:
             host_ids = np.asarray(ids)
