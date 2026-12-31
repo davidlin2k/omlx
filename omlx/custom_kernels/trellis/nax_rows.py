@@ -313,10 +313,25 @@ STORE
         fwht128_simd(zz, lane);
         #pragma unroll
         for (int q = 0; q < 4; ++q) zz[q] = ((sbo >> q) & 1u) ? -zz[q] : zz[q];
+EPILOGUE
         device uint* o = (device uint*)(y + size_t(m) * N + row0);
         o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
         o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
     }
+"""
+
+# RoPE on the last RD of every HD outputs: adjacent pairs, fp32 on the bf16 output.
+ROPE = r"""
+        if (row0 % HD >= HD - RD) {
+            const int p = m * (RD / 2) + (row0 % HD - (HD - RD)) / 2;
+            #pragma unroll
+            for (int q = 0; q < 4; q += 2) {
+                const float cs = cosv[p + q / 2], sn = sinv[p + q / 2];
+                const float a = float(as_type<bfloat>(ushort(f2bf(zz[q])))), b = float(as_type<bfloat>(ushort(f2bf(zz[q + 1]))));
+                zz[q] = a * cs - b * sn;
+                zz[q + 1] = a * sn + b * cs;
+            }
+        }
 """
 
 _KERNELS: dict = {}
@@ -335,8 +350,8 @@ def _store(code: str) -> str:
     return "\n".join(lines)
 
 
-def _kernel(code: str, fused: bool, parts: int = 1):
-    key = (code, fused, parts)
+def _kernel(code: str, fused: bool, parts: int = 1, rope: bool = False):
+    key = (code, fused, parts, rope)
     if key not in _KERNELS:
         if fused:
             xsource, space = FUSED_SMALL_SOURCE, "threadgroup"
@@ -344,9 +359,12 @@ def _kernel(code: str, fused: bool, parts: int = 1):
         else:
             xsource, space = DEVICE_SOURCE, "device"
             inputs = ["w", "xd", "xsd", "signs", "rs"]
+        if rope:
+            inputs += ["cosv", "sinv"]
         source = MAIN.replace("XSOURCE", xsource).replace("XSPACE", space)
         source = source.replace("STORE", _store(code))
         source = source.replace("CENTRE", codes.centre_literal(code))
+        source = source.replace("EPILOGUE", ROPE if rope else "")
         if parts > 1:
             source = gemv.replace_once(
                 source,
@@ -354,7 +372,7 @@ def _kernel(code: str, fused: bool, parts: int = 1):
                 gemv.part_output(parts, "m", "M"),
             )
         _KERNELS[key] = mx.fast.metal_kernel(
-            name=f"omlx_trellis_nax_rows_{code}{'_f' if fused else ''}_p{parts}",
+            name=f"omlx_trellis_nax_rows_{code}{'_f' if fused else ''}_p{parts}{'_rope' if rope else ''}",
             input_names=inputs,
             output_names=["y", "scratch"],
             header=NAX_TILE_HEADER + codes.HELPERS,
@@ -425,8 +443,13 @@ class NaxRows:
         )
 
     def launch(
-        self, x: mx.array, rotated: tuple[mx.array, mx.array] | None = None
+        self,
+        x: mx.array,
+        rotated: tuple[mx.array, mx.array] | None = None,
+        rope: tuple[mx.array, mx.array, int] | None = None,
     ) -> list[mx.array]:
+        """One output per stacked matrix. ``rope`` (cos and sin [m, RD / 2], head width)
+        rotates the last RD outputs of every head."""
         d = self.decode
         m, nblk, nsplit = x.shape[0], d.n // 128, self.nsplit
         fused = rotated is None and self._fused(m)
@@ -448,9 +471,13 @@ class NaxRows:
             ("N1", parts[1] if len(parts) > 2 else 0),
             ("N2", parts[2] if len(parts) > 3 else 0),
         ]
+        trig = []
+        if rope is not None:
+            *trig, head = rope
+            tmpl += [("HD", head), ("RD", 2 * trig[0].shape[-1])]
         floats = (nblk * 8 + 3) // 4 * 4 + nblk * nsplit * m * 128 if nsplit > 1 else 0
-        out = _kernel(d.code, fused, len(parts))(
-            inputs=[d.words, *inputs, d.signs, d.rs],
+        out = _kernel(d.code, fused, len(parts), rope is not None)(
+            inputs=[d.words, *inputs, d.signs, d.rs, *trig],
             template=tmpl,
             grid=(nblk * nsplit * 256, 1, 1),
             threadgroup=(256, 1, 1),
@@ -466,6 +493,9 @@ class NaxRows:
         ]
 
     def __call__(
-        self, x: mx.array, rotated: tuple[mx.array, mx.array] | None = None
+        self,
+        x: mx.array,
+        rotated: tuple[mx.array, mx.array] | None = None,
+        rope: tuple[mx.array, mx.array, int] | None = None,
     ) -> mx.array:
-        return self.launch(x, rotated)[0]
+        return self.launch(x, rotated, rope)[0]

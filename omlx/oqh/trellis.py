@@ -139,6 +139,16 @@ class TrellisLinear(_Tensors):
             y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
+    def _own_nax(self) -> nax_rows.NaxRows:
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+        return self._nax
+
+    def nax_heads(self, x: mx.array, rope: tuple[mx.array, mx.array, int]) -> mx.array:
+        """``nax_rows`` of up to 16 bf16 rows ``x`` [m, K], with the ``rope`` of ``NaxRows.launch``."""
+        nax = self._own_nax()
+        return nax(x, self._nax_rotated(x, x, nax), rope)
+
     def nax_rows(self, x: mx.array) -> mx.array:
         """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
@@ -156,14 +166,13 @@ class TrellisLinear(_Tensors):
                     ]
                 )
         else:
-            if self._nax is None:
-                object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+            nax = self._own_nax()
             if flat.shape[0] <= step:
-                y = self._nax(flat, self._nax_rotated(x, flat, self._nax))
+                y = nax(flat, self._nax_rotated(x, flat, nax))
             else:
                 y = mx.concatenate(
                     [
-                        self._nax(flat[i : i + step])
+                        nax(flat[i : i + step])
                         for i in range(0, flat.shape[0], step)
                     ]
                 )

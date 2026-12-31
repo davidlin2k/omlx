@@ -26,6 +26,7 @@ from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_moe, decode_nax, head
+from omlx.patches.deepseek_v41.activation import rope_activation
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.dspark import proposal_hidden
@@ -1541,6 +1542,20 @@ def test_routes_take_the_best_gate_scores(rows):
     held, count = np.asarray(picks), np.asarray(_picks(idx))
     assert held[:, 0].tolist() == count[:, 0].tolist()
     assert all(a[1 : a[0] + 1].tolist() == b[1 : b[0] + 1].tolist() for a, b in zip(held, count))
+
+
+def test_trellis_projection_rotates_its_heads_like_a_rope_launch():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(12)
+    proj = _trellis_linear(rng, 1024, 1280)
+    x = mx.array(rng.normal(0, 1, (6, 1280)).astype(np.float32)).astype(mx.bfloat16)
+    angle = mx.array(rng.uniform(0, 6, (6, 32)).astype(np.float32))
+    cos, sin = mx.cos(angle), mx.sin(angle)
+    want = rope_activation(proj.nax_rows(x).reshape(1, 6, 2, 512), cos, sin).reshape(6, -1)
+    for rows in (1, 3, 6):
+        got = proj.nax_heads(x[:rows], (cos[:rows], sin[:rows], 512))
+        assert mx.array_equal(got, want[:rows]).item(), rows
 
 
 @pytest.mark.parametrize(

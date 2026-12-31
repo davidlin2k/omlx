@@ -235,7 +235,10 @@ def _trellis_proj(proj, x, exact):
 
 def _trellis_q(att, qr, cos, sin, c, exact=False):
     r_n = qr.shape[0]
-    q = _trellis_proj(att.wq_b, qr, exact).reshape(1, r_n, c.n_heads, c.head_dim)
+    if exact and DN.nax_enabled():
+        return att.wq_b.nax_heads(qr, (cos, sin, c.head_dim))
+    with _rows_exact(exact):
+        q = att.wq_b(qr).reshape(1, r_n, c.n_heads, c.head_dim)
     return rope_activation(q, cos.reshape(r_n, -1), sin.reshape(r_n, -1)).reshape(r_n, -1)
 
 
