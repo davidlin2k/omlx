@@ -214,11 +214,13 @@ DN_ACT = """float g = 0.0f, uu = 0.0f;
                 }
                 const float hv = act(g, uu);"""
 
+DN_HP = "const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * (2 * K);"
+
 DN_ROT_HEAD = r"""
     {
         float u[PPT];
         const int jl = (int(tid) >> 5) * M8 + int(lane) * PPT;
-        const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * (2 * K);
+        DN_HP
         #pragma unroll
         for (int r = 0; r < PPT; ++r) u[r] = 0.0f;
         #pragma unroll
@@ -233,13 +235,13 @@ DN_ROT_HEAD = r"""
             }
         }
         if (tid == 0) xsum_t = float(KR) * u[0];
-""".replace("VALUE", DN_ACT)
+""".replace("VALUE", DN_ACT).replace("DN_HP", DN_HP)
 
 ROT_SMALL = r"""
     {
         constexpr int VPL = ROT / 32;
         float part = 0.0f;
-        for (int b = int(sg); b < KR / ROT; b += T / 32) {
+        for (int b = int(sg); sg < uint(T / 32) && b < KR / ROT; b += T / 32) {
             const int j0 = rbase + b * ROT + int(lane) * VPL;
             const uint sbits = isp[j0 >> 5] >> (j0 & 31);
             float u[VPL];
@@ -285,9 +287,7 @@ ROT_SMALL = r"""
 
 GU_ROT_SMALL = ROT_SMALL.replace("VALUE", "const float hv = float(xp0[j0 + r]);")
 
-DN_ROT_SMALL = r"""
-    const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * (2 * K);
-""" + ROT_SMALL.replace("VALUE", DN_ACT)
+DN_ROT_SMALL = f"    {DN_HP}\n" + ROT_SMALL.replace("VALUE", DN_ACT)
 
 PRE_Z = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -807,9 +807,36 @@ BATCH_ROTATE_X = (
     + "    }\n"
 )
 
+BATCH_ROWS_OUT = r"""
+// Four rows a lane from row0 of one output of BATCH_DECODE, 128 a SIMD group: rotated back, signs applied.
+inline float4 batch_rows(const device float* z, const device uint* os, int row0, uint lane) {
+    const uint at = uint(row0) + 4 * lane, signs = os[at >> 5] >> (at & 31u);
+    float v[4] = {z[at], z[at + 1], z[at + 2], z[at + 3]};
+    fwht128_simd(v, lane);
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) v[q] = ((signs >> q) & 1u) ? -v[q] : v[q];
+    return float4(v[0], v[1], v[2], v[3]);
+}
+"""
+
 BATCH_ROTATE_H = r"""
+    constexpr int GU = 2 * K;
     const int row = tg / NSPLIT / NSEL, s = tg / NSPLIT % NSEL, split = tg % NSPLIT;
-    const device uint* isp = isx + size_t(s == TOPK ? uint(NE) : idx[row * TOPK + s]) * (K / 32);
+    const uint ei = s == TOPK ? uint(NE) : idx[row * TOPK + s];
+    const device uint* isp = isx + size_t(ei) * (K / 32);
+    const device uint* osp = os + size_t(ei) * (GU / 32);
+    const device float* zq = s == TOPK ? zsh + size_t(row) * NSPG * GU : z + (size_t(row) * TOPK + s) * NSPG * GU;
+    threadgroup float acted[K];
+    for (int b = int(sg) * 128; b < K; b += int(simdgroups_per_threadgroup) * 128) {
+        float4 g = 0.0f, u = 0.0f;
+        for (int sp = 0; sp < NSPG; ++sp) {
+            g += batch_rows(zq + size_t(sp) * GU, osp, b, lane);
+            u += batch_rows(zq + size_t(sp) * GU, osp, K + b, lane);
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) acted[b + 4 * int(lane) + q] = act(g[q], u[q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 """
 
 BATCH_ROTATE_OUT = r"""
@@ -907,55 +934,23 @@ BATCH_DECODE_ROWS = (
 """
 )
 
-BATCH_SLOT = r"""
-        const device float* zq = (s == TOPK ? zsh + size_t(row) * NSPLIT * N : z + (size_t(row) * TOPK + s) * NSPLIT * N) + row0;
-        const uint ei = s == TOPK ? uint(NE) : idx[row * TOPK + s];
-        const uint sbb = (os[size_t(ei) * (N / 32) + (row0 >> 5)] >> (row0 & 31)) & 15u;
-        for (int split = 0; split < NSPLIT; ++split) {
-            float v[4];
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) v[q] = zq[size_t(split) * N + q];
-            fwht128_simd(v, lane);
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) v[q] = ((sbb >> q) & 1u) ? -v[q] : v[q];
-"""
-
-BATCH_PARTS = (
-    r"""
+BATCH_SUM = r"""
     const uint lane = thread_index_in_simdgroup;
     const int tg = int(threadgroup_position_in_grid.x);
-    const int row0 = tg % (N / 128) * 128 + 4 * int(lane);
-    const int row = tg / (N / 128) / NSEL, s = tg / (N / 128) % NSEL;
-    float4 a = float4(0.0f);
-"""
-    + BATCH_SLOT
-    + r"""
-            a += float4(v[0], v[1], v[2], v[3]);
-        }
-    *((device float4*)(y + (size_t(row) * NSEL + s) * N + row0)) = a;
-"""
-)
-
-BATCH_SUM = (
-    r"""
-    const uint lane = thread_index_in_simdgroup;
-    const int tg = int(threadgroup_position_in_grid.x);
-    const int row0 = tg % (N / 128) * 128 + 4 * int(lane);
-    const int row = tg / (N / 128);
+    const int row0 = tg % (N / 128) * 128, row = tg / (N / 128);
     float4 a = float4(0.0f);
     for (int s = 0; s < NSEL; ++s) {
         const float wgt = s == TOPK ? 1.0f / (1.0f + metal::precise::exp(-sgl[row])) : float(scores[row * TOPK + s]);
-"""
-    + BATCH_SLOT
-    + r"""
-            const float4 c = float4(v[0], v[1], v[2], v[3]) * wgt;
+        const device float* zq = s == TOPK ? zsh + size_t(row) * NSPLIT * N : z + (size_t(row) * TOPK + s) * NSPLIT * N;
+        const device uint* osp = os + size_t(s == TOPK ? uint(NE) : idx[row * TOPK + s]) * (N / 32);
+        for (int split = 0; split < NSPLIT; ++split) {
+            const float4 c = batch_rows(zq + size_t(split) * N, osp, row0, lane) * wgt;
             a += NSPLIT == 1 ? float4(bfloat4(c)) : c;
         }
     }
     #pragma unroll
-    for (int q = 0; q < 4; ++q) y[size_t(row) * N + row0 + q] = OT(a[q]);
+    for (int q = 0; q < 4; ++q) y[size_t(row) * N + row0 + 4 * lane + q] = OT(a[q]);
 """
-)
 
 _KERNELS: dict = {}
 _METAL_TYPE = {mx.bfloat16: "bfloat", mx.float16: "half", mx.float32: "float"}
@@ -1221,16 +1216,17 @@ def _batch_rotate_kernel(gu: bool, small: bool, activation: tuple):
         select, inputs = BATCH_ROTATE_X, ["x", "isg", "gw", "mrows"]
         rot = GU_ROT_SMALL if small else GU_ROT_HEAD + FWHT_TAIL
     else:
-        select, inputs = BATCH_ROTATE_H, ["h", "idx", "isx", "mrows"]
+        select, inputs = BATCH_ROTATE_H, ["zsh", "z", "os", "idx", "isx", "mrows"]
         rot = DN_ROT_SMALL if small else DN_ROT_HEAD + FWHT_TAIL
+        rot = rot.replace(DN_HP, "").replace(DN_ACT, "const float hv = acted[j0 + r];")
     k0 = SELECT[SELECT.index("    const int k0") : SELECT.index("    const int tr")]
     tag = "_".join(str(v).replace(".", "p") for v in activation)
     return mx.fast.metal_kernel(
         name=f"omlx_trellis_moe_batch_rotate_{'x' if gu else 'h'}_{tag}{'_s' if small else ''}",
         input_names=inputs,
         output_names=["rot", "rotsum"] + ["sgl"] * gu,
-        header=codes.HELPERS + _activation(activation),
-        source=_gate_up_reads(HEAD + select + k0 + rot + BATCH_ROTATE_OUT, activation),
+        header=codes.HELPERS + BATCH_ROWS_OUT + _activation(activation),
+        source=HEAD + select + k0 + rot + BATCH_ROTATE_OUT,
     )
 
 
@@ -1581,7 +1577,7 @@ class MoEBlock:
         return outputs
 
     def decode_batch(self, x, inds, scores, picks):
-        """``self(x, inds, scores)`` for a block with a shared expert, bit for bit.
+        """``self(x, inds, scores)`` for a block with a shared expert and gated experts, bit for bit.
 
         Up to ``decode_rows()`` rows read and decode an expert they share together, by
         ``picks`` [M * top_k, BATCH_ROWS + 1], ``batch_picks`` of every slot of ``inds``."""
@@ -1604,25 +1600,13 @@ class MoEBlock:
             output_dtypes=[mx.float16, mx.float32, mx.float32],
         )
         zsh, z = self._batch_launch(False, rot, rotsum, inds, picks, rows)
-        (parts,) = _kernel(
-            "omlx_trellis_moe_batch_parts",
-            input_names=["zsh", "z", "os", "idx"],
-            output_names=["y"],
-            header=codes.HELPERS,
-            source=BATCH_PARTS,
-        )(
-            inputs=[zsh, z, self.osd_gu, inds],
-            template=[("N", self.n_gu), ("NSPLIT", split_gu)] + select,
-            grid=(slots * self.n_gu // 4, 1, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(slots * self.n_gu,)],
-            output_dtypes=[mx.float32],
-        )
+        # The small rotation uses the first 8 SIMD groups, reading gate+up back all of them.
+        threads = 1024 if self.rot_dn < 512 else 256
         rot, rotsum = _batch_rotate_kernel(False, self.rot_dn < 512, self.activation)(
-            inputs=[parts, inds, self.isd_dn, count],
-            template=self._tmpl(self.inter, self.kr_dn, self.rot_dn, h) + [("NSPG", 1)],
-            grid=(slots * split_dn * 256, 1, 1),
-            threadgroup=(256, 1, 1),
+            inputs=[zsh, z, self.osd_gu, inds, self.isd_dn, count],
+            template=self._tmpl_dn,
+            grid=(slots * split_dn * threads, 1, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(slots * self.inter,), (slots * split_dn,)],
             output_dtypes=[mx.float16, mx.float32],
         )
@@ -1631,7 +1615,7 @@ class MoEBlock:
             "omlx_trellis_moe_batch_sum",
             input_names=["zsh", "z", "os", "idx", "scores", "sgl"],
             output_names=["y"],
-            header=codes.HELPERS,
+            header=codes.HELPERS + BATCH_ROWS_OUT,
             source=BATCH_SUM,
         )(
             inputs=[zsh, z, self.osd_dn, inds, scores, sgl],

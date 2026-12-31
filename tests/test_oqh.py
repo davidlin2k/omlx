@@ -2012,6 +2012,7 @@ def _picks(inds):
     return mx.array(out)
 
 
+@pytest.mark.parametrize("hidden,inter", [(1536, 768), (1024, 512)])
 @pytest.mark.parametrize(
     "picks",
     [
@@ -2021,9 +2022,8 @@ def _picks(inds):
     ],
     ids=["none", "some", "all"],
 )
-def test_trellis_moe_rows_that_share_experts_match_one_row_decode(picks):
+def test_trellis_moe_rows_that_share_experts_match_one_row_decode(picks, hidden, inter):
     rng = np.random.default_rng(31)
-    hidden, inter = 1536, 768
     isign = _sign_bits(rng, hidden)
     names = ("tq_words", "tq_rscale", "tq_osign")
     shared_gu = _trellis_matrix(rng, "t6", 2 * inter, hidden, isign)[0]
