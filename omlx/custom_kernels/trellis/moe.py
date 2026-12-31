@@ -770,7 +770,7 @@ ACT_ROTATE_SMALL = r"""
 PREFILL_COMBINE = r"""
     const uint i = thread_position_in_grid.x * 4;
     const uint t = i / N, j = i % N;
-    float4 a = float4(float(res[i]), float(res[i + 1]), float(res[i + 2]), float(res[i + 3]));
+    float4 a = RES ? float4(float(res[i]), float(res[i + 1]), float(res[i + 2]), float(res[i + 3])) : float4(0.0f);
     #pragma unroll
     for (int k = 0; k < TOPK1; ++k) a += float4(*((const device bfloat4*)(c + size_t(inv[t * TOPK1 + k]) * N + j)));
     y[i] = bfloat(a.x);
@@ -1796,7 +1796,8 @@ class MoEBlock:
 
     @staticmethod
     def combine(residual, contrib, inv, nsel, dtype):
-        m, h = residual.shape
+        """Each row's sum of its ``nsel`` contributions, added to ``residual`` [M, hidden] or None."""
+        m, h = inv.size // nsel, contrib.shape[-1]
         out = _METAL_TYPE[dtype]
         (y,) = _kernel(
             f"omlx_trellis_moe_prefill_combine_{out}",
@@ -1804,8 +1805,8 @@ class MoEBlock:
             output_names=["y"],
             source=PREFILL_COMBINE.replace("bfloat(a.", f"{out}(a."),
         )(
-            inputs=[residual, contrib, inv],
-            template=[("N", h), ("TOPK1", nsel)],
+            inputs=[contrib[0] if residual is None else residual, contrib, inv],
+            template=[("N", h), ("TOPK1", nsel), ("RES", residual is not None)],
             grid=(m * h // 4, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(m, h)],
@@ -1821,12 +1822,11 @@ class MoEBlock:
         x, scores = x.astype(mx.bfloat16), scores.astype(mx.bfloat16)
         if rows <= decode_rows():
             return self.decode(x, inds, scores, residual, dtype)
-        res = mx.zeros_like(x) if residual is None else residual
         return self.prefill(
             x.reshape(rows, self.hidden),
             inds.reshape(rows, -1),
             scores.reshape(rows, -1),
-            res.reshape(rows, self.hidden),
+            None if residual is None else residual.reshape(rows, self.hidden),
             dtype,
         ).reshape(x.shape)
 
