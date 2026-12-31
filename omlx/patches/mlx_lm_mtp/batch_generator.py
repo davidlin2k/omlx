@@ -3608,10 +3608,11 @@ def _dspark_next_drafts(
             )
             logits_2d = _apply_processors(draft_procs, prefix, logits_2d)
         lp_2d = _logprobs(logits_2d)
-        token = _ensure_uint32(sampler(lp_2d))
+        token, accept_lp = _sample_draft_with_logprobs(sampler, lp_2d)
+        token = _ensure_uint32(token)
         draft_toks.append(token)
         draft_lps.append(lp_2d.squeeze(0))
-        draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
+        draft_accept_lps.append(accept_lp.squeeze(0))
         previous = token.reshape(1)
 
     _restore_snapshotable(draft_procs, snap)
@@ -3689,7 +3690,7 @@ def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None
         samplers = [_resolve_sampler(job[0]) for job in group]
         procs = [_live_processors(_proc_list(job[0]), depth) for job in group]
         snaps = [_snap_snapshotable(p) for p in procs]
-        tokens, lps = [], []
+        tokens, lps, accept_lps = [], [], []
         for idx in range(depth):
             if step_logits is not None:
                 block = step_logits(logits, idx, previous)
@@ -3697,7 +3698,7 @@ def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None
                 bias, _ = host.dspark_markov(previous)
                 block = logits[:, idx, :] + bias
             if greedy:
-                lp = _logprobs(block)
+                lp = accept_lp = _logprobs(block)
                 token = _ensure_uint32(mx.argmax(lp, axis=-1))
             else:
                 prefixes = [
@@ -3720,14 +3721,16 @@ def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None
                     for r, prefix in enumerate(prefixes)
                 ]
                 lp = _logprobs(mx.concatenate(rows))
-                token = mx.concatenate(
-                    [
-                        _ensure_uint32(sampler(lp[r : r + 1])).reshape(1)
+                drawn, accept_lp = zip(
+                    *(
+                        _sample_draft_with_logprobs(sampler, lp[r : r + 1])
                         for r, sampler in enumerate(samplers)
-                    ]
+                    )
                 )
+                token = mx.concatenate([_ensure_uint32(t).reshape(1) for t in drawn])
             tokens.append(token)
             lps.append(lp)
+            accept_lps.append(accept_lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
         tops = mx.exp(mx.stack([lp.max(axis=-1) for lp in lps], axis=1))
@@ -3735,9 +3738,7 @@ def _dspark_draft_jobs(jobs: List[tuple], queued: Optional[_QueuedBlocks] = None
             _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
             state.draft_lps = _BlockRows([lp[r] for lp in lps], tops[r])
-            state.draft_accept_lps = [
-                _accept_lp_for(samplers[r], lp[r : r + 1]).squeeze(0) for lp in lps
-            ]
+            state.draft_accept_lps = [lp[r].reshape(-1) for lp in accept_lps]
         mx.async_eval([(job[1].drafts, job[1].draft_lps.tops) for job in group])
 
 

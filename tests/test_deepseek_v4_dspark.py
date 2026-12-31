@@ -236,7 +236,7 @@ def test_dspark_sanitize_keeps_direct_stage_layout(dsv4):
     assert not any(".block." in key for key in out if key.startswith("mtp."))
 
 
-def test_dspark_generation_batch_samples_markov_chain(dsv4):
+def _drafted(dsv4, sampler):
     from omlx.patches.mlx_lm_mtp import set_mtp_active, set_mtp_depth
     from omlx.patches.mlx_lm_mtp.batch_generator import (
         _dspark_next_drafts,
@@ -249,15 +249,10 @@ def test_dspark_generation_batch_samples_markov_chain(dsv4):
         model = dsv4.Model(_tiny_config(dsv4))
     finally:
         set_mtp_active(False)
-
-    def greedy(logprobs):
-        return mx.argmax(logprobs, axis=-1)
-
-    greedy.temp = 0.0
     batch = SimpleNamespace(
         model=model,
         samplers=[None],
-        fallback_sampler=greedy,
+        fallback_sampler=sampler,
         logits_processors=[[]],
     )
     state = _MtpState(depth=3, mtp_cache=model.make_mtp_cache())
@@ -269,11 +264,37 @@ def test_dspark_generation_batch_samples_markov_chain(dsv4):
         None,
     )
     mx.eval(state.drafts)
+    return state
+
+
+def test_dspark_generation_batch_samples_markov_chain(dsv4):
+    def greedy(logprobs):
+        return mx.argmax(logprobs, axis=-1)
+
+    greedy.temp = 0.0
+    state = _drafted(dsv4, greedy)
 
     assert state.drafts.shape == (3,)
     assert len(state.draft_lps) == 3
     assert len(state.draft_accept_lps) == 3
     assert state.hist_offset == 1
+
+
+def test_dspark_filters_the_logits_of_a_sampled_draft_once(dsv4, monkeypatch):
+    from omlx.patches.mlx_lm_mtp.batch_generator import _accept_lp_for
+    from omlx.utils import sampling
+
+    filtered = []
+    apply_top_p = sampling.apply_top_p
+    monkeypatch.setattr(
+        sampling, "apply_top_p", lambda *a: (filtered.append(1), apply_top_p(*a))[1]
+    )
+    sampler = sampling.make_sampler(temp=0.8, top_p=0.9)
+    state = _drafted(dsv4, sampler)
+
+    assert len(filtered) == 3
+    for lp, density in zip(state.draft_lps, state.draft_accept_lps, strict=True):
+        assert mx.array_equal(density, _accept_lp_for(sampler, lp[None])[0]).item()
 
 
 @pytest.mark.parametrize(
