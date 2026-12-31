@@ -301,10 +301,10 @@ def _ffn_nb(blk, normed, c, tiles, beside=()):
     """The feed-forward of ``normed``: the normed rows for trellis experts, else what
     ``_norm_quant`` makes them from."""
     if isinstance(blk.ffn.experts, TrellisExperts):
-        idx, w = DM.route(blk.ffn, normed, c)
+        idx, w, picks = DM.route(blk.ffn, normed, c)
         block = blk.ffn.trellis_block()
-        decode = block if blk.ffn.experts.offloaded else block.decode_batch
-        f, routed = decode(normed, idx, w), None
+        f = block(normed, idx, w) if blk.ffn.experts.offloaded else block.decode_batch(normed, idx, w, picks)
+        routed = None
     else:
         x, xq = _norm_quant(*normed)
         # mlx: a launch waits for the whole command buffer that made its input.

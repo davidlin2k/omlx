@@ -1987,6 +1987,18 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
+def _picks(inds):
+    """The slots of each routed expert in groups of ``BATCH_ROWS``, listed at a group's first slot."""
+    flat, size = np.asarray(inds).reshape(-1), moe_kernels.BATCH_ROWS
+    out = np.zeros((len(flat), size + 1), np.int32)
+    for expert in np.unique(flat):
+        slots = np.flatnonzero(flat == expert)
+        for i in range(0, len(slots), size):
+            group = slots[i : i + size]
+            out[group[0], : len(group) + 1] = [len(group), *group]
+    return mx.array(out)
+
+
 @pytest.mark.parametrize(
     "picks",
     [
@@ -2025,7 +2037,7 @@ def test_trellis_moe_rows_that_share_experts_match_one_row_decode(picks):
         [block(x[i : i + 1], inds[i : i + 1], scores[i : i + 1]) for i in range(len(x))]
     )
     for rows in range(2, len(picks) + 1):
-        got = block.decode_batch(x[:rows], inds[:rows], scores[:rows])
+        got = block.decode_batch(x[:rows], inds[:rows], scores[:rows], _picks(inds[:rows]))
         assert mx.array_equal(got, want[:rows]).item(), rows
 
 

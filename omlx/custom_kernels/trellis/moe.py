@@ -779,15 +779,18 @@ PREFILL_COMBINE = r"""
 """
 
 BATCH_PICKS = r"""
-    const int own = int(thread_position_in_grid.x);
-    device int* pick = picks + own * (MR + 1);
+// pick[0] of slot own: for how many of the slots with its expert BATCH_DECODE decodes there, at most
+// MR, and pick[1..] which. The slots that another one decodes for hold 0.
+template <int MR, typename I>
+inline void batch_picks(I idx, int slots, int own, device int* pick) {
     int before = 0, n = 0;
-    for (int p = 0; p < int(mrows[0]) * TOPK && n < MR; ++p) {
+    for (int p = 0; p < slots && n < MR; ++p) {
         if (idx[p] != idx[own]) continue;
         if (p < own) ++before;
         else pick[++n] = p;
     }
     pick[0] = before % MR == 0 ? n : 0;
+}
 """
 
 BATCH_ROTATE_X = (
@@ -1577,31 +1580,19 @@ class MoEBlock:
             )
         return outputs
 
-    def decode_batch(self, x, inds, scores):
+    def decode_batch(self, x, inds, scores, picks):
         """``self(x, inds, scores)`` for a block with a shared expert, bit for bit.
 
-        Up to ``decode_rows()`` rows read and decode an expert they share together."""
+        Up to ``decode_rows()`` rows read and decode an expert they share together, by
+        ``picks`` [M * top_k, BATCH_ROWS + 1], ``batch_picks`` of every slot of ``inds``."""
         h, rows = self.hidden, x.size // self.hidden
         if not 1 < rows <= decode_rows():
             return self(x, inds, scores)
         dtype, count = x.dtype, gemv.int_input(rows)
         x, scores = x.astype(mx.bfloat16), scores.astype(mx.bfloat16)
-        slots, picked = rows * self.nsel, rows * self.top_k
+        slots = rows * self.nsel
         split_gu, split_dn = h // self.kr, self.inter // self.kr_dn
         select = [("NSEL", self.nsel), ("TOPK", self.top_k), ("NE", self.n_experts)]
-        (picks,) = _kernel(
-            "omlx_trellis_moe_batch_picks",
-            input_names=["idx", "mrows"],
-            output_names=["picks"],
-            source=BATCH_PICKS,
-        )(
-            inputs=[inds, count],
-            template=[("TOPK", self.top_k), ("MR", BATCH_ROWS)],
-            grid=(picked, 1, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(picked * (BATCH_ROWS + 1),)],
-            output_dtypes=[mx.int32],
-        )
         rot, rotsum, sgl = _batch_rotate_kernel(
             True, self.rot_gu < 512, self.activation
         )(

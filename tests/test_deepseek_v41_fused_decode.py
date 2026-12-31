@@ -25,7 +25,7 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
-from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
+from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_moe, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.dspark import proposal_hidden
@@ -35,6 +35,7 @@ from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_act
 from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
 from tests.test_oqh import (
+    _picks,
     _quantize,
     _rel,
     _sign_bits,
@@ -1517,6 +1518,29 @@ def test_stream_step_and_norm_in_one_launch_match_a_launch_for_each(dim):
         assert mx.array_equal(h, want_h).item()
         assert mx.array_equal(x, want_x).item()
         assert mx.array_equal(xq, want_xq).item()
+
+
+@pytest.mark.parametrize("rows", [1, 3, 6, 16])
+def test_routes_take_the_best_gate_scores(rows):
+    experts, active = 384, 6
+    rng = np.random.default_rng(rows)
+    weight = rng.normal(0, 0.03, (experts, 1024)).astype(np.float32)
+    weight[101] = weight[7]  # a tie, which goes to the lower index
+    bias = rng.normal(0, 0.01, experts).astype(np.float32)
+    bias[[7, 101]] = 1
+    gate = SimpleNamespace(weight=mx.array(weight).astype(mx.bfloat16), routing_bias=lambda: mx.array(bias))
+    moe = SimpleNamespace(gate=gate)
+    c = SimpleNamespace(dim=1024, n_routed_experts=experts, n_activated_experts=active, route_scale=1.5)
+    x = mx.array(np.repeat(rng.normal(0, 1, (rows + 1 >> 1, 1024)), 2, 0)[:rows].astype(np.float32)).astype(mx.bfloat16)
+    idx, w, picks = decode_moe.route(moe, x, c)
+    scores = np.asarray(decode_moe._gate(moe, x, c)[0]).reshape(rows, experts)
+    want = np.argsort(-(scores + bias), axis=1, kind="stable")[:, :active]
+    assert np.asarray(idx).tolist() == want.tolist()
+    best = np.take_along_axis(scores, want, 1)
+    np.testing.assert_allclose(np.asarray(w), best / best.sum(1, keepdims=True) * 1.5, rtol=1e-6)
+    held, count = np.asarray(picks), np.asarray(_picks(idx))
+    assert held[:, 0].tolist() == count[:, 0].tolist()
+    assert all(a[1 : a[0] + 1].tolist() == b[1 : b[0] + 1].tolist() for a, b in zip(held, count))
 
 
 @pytest.mark.parametrize(
