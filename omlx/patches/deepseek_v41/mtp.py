@@ -2,6 +2,7 @@
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
 from contextlib import nullcontext
+from itertools import accumulate
 
 import mlx.core as mx
 import numpy as np
@@ -316,7 +317,8 @@ class DSparkMixin:
             mx.eval(logits, self.dspark_logits(block), self.dspark_markov(ids[0, :rows]))
             self.mtp_partial_rollback(cache, 0, rows - 1)
             if rows > 1 and not nax_enabled():
-                mx.eval(self.mtp_verify_rows(ids[:, :rows].T, [cache] * rows)[0])
+                caches = [[item.extract(0) for item in cache] for _ in range(rows)]
+                mx.eval(self.mtp_verify_rows([ids[0, :1]] * rows, caches)[0])
         if drafts:
             depth, token = self._omlx_mtp_depth, ids[0, :1]
             block = self.dspark_prepare_block(None, hidden, token, token, rows - 1, depth, rings)()
@@ -334,6 +336,9 @@ class DSparkMixin:
 
     def mtp_batch_activation_ok(self, cache, rows):
         return self._batched_decode_ok((rows, 1), cache, cache[0].make_mask(1), None, True, {})
+
+    # mtp_verify_rows takes one block per request, of any lengths.
+    mtp_verify_rows_ragged = True
 
     def mtp_shared_verify_rows(self):
         """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
@@ -363,32 +368,42 @@ class DSparkMixin:
         requests' blocks together (mtp_verify_rows); tensor ranks do not."""
         return self._stage()[0][1]._tensor_group is None
 
-    def mtp_verify_rows_ok(self, row_caches, width):
-        """Whether mtp_verify_rows can verify these requests' blocks of `width` tokens."""
-        if len(row_caches) < 2:
-            return False
-        merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
-        ids = mx.zeros((len(row_caches), width), mx.int32)
-        return self._batched_verify_ok(ids, merged, merged[0].make_mask(width), None, {})
+    def mtp_verify_rows_ok(self, row_caches, rows):
+        """Whether mtp_verify_rows can verify these requests' blocks of ``rows`` tokens together."""
+        return rows <= self.mtp_shared_verify_rows() and not any(
+            item.empty() or item.has_pending() for cache in row_caches for item in cache
+        )
 
-    def mtp_verify_rows(self, inputs, row_caches):
-        """Verify B requests' MTP blocks (inputs: [B, R]) in one forward.
+    def mtp_verify_rows(self, blocks, row_caches):
+        """Verify several requests' MTP blocks in one forward.
 
-        row_caches holds each request's cache. Returns (logits [B, R, V], DSpark target
-        hidden [B, R, taps * dim], the requests' advanced caches): each request's cache
-        and rollback record are those of its own verify forward, so mtp_partial_rollback
-        then runs on each request alone.
+        blocks[r] holds request r's tokens, its confirmed one and then its drafts, and
+        row_caches[r] its cache. Returns the logits [1, R, V] and the DSpark target hidden
+        [1, R, taps * dim] of each request and the advanced caches: each request's cache and
+        rollback record are those of its own verify forward, so mtp_partial_rollback then
+        runs on each request alone.
         """
-        merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
-        logits, hidden = self(inputs, cache=merged, return_hidden=True, n_confirmed=1)
-        stashes = merged[0]._mtp_row_stashes
-        merged[0]._mtp_row_stashes = None
-        out = []
-        for r, stash in enumerate(stashes):
-            rc = [item.extract(r) for item in merged]
-            rc[0]._mtp_draft_stash = stash
-            out.append(rc)
-        return logits, hidden, out
+        befores = [cache[0].size() for cache in row_caches]
+        snapshots = [
+            [(list(item.cache), item.left_padding, item.lengths) for item in cache]
+            for cache in row_caches
+        ]
+        states = [[{} for _ in cache] for cache in row_caches]
+        logits, hidden = self._forward_verify_batched(
+            blocks,
+            row_caches,
+            states,
+            capture=not getattr(self, "_omlx_mtp_verify_only", False),
+        )
+        for cache, *stash in zip(row_caches, blocks, snapshots, befores, states):
+            stash[0] = stash[0][None]
+            cache[0]._mtp_draft_stash = tuple(stash)
+        ends = list(accumulate(int(block.shape[0]) for block in blocks))[:-1]
+        return (
+            mx.split(logits, ends, axis=1),
+            [None] * len(blocks) if hidden is None else mx.split(hidden, ends, axis=1),
+            row_caches,
+        )
 
     def mtp_partial_rollback(self, cache, accepted, num_drafts):
         if not 0 <= accepted <= num_drafts:
@@ -461,25 +476,13 @@ class DSparkMixin:
                 raise ValueError("CED prefill cannot supply full hidden/verify states")
         prime = active and not capture and not verify and input_ids.shape[0] == 1
         verify_states = None
-        rows = input_ids.shape[0]
         if verify:
-            if inputs_embeds is not None:
-                raise ValueError("DSpark verification requires text decode rows")
-            if rows == 1:
-                self._start_ngrams(cache, np.asarray(input_ids))
-                before = cache[0].size()
-                snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
-                verify_states = [{} for _ in cache]
-            else:
-                # Several requests' blocks in one forward: each row keeps the rollback
-                # record its own verify forward would leave (see mtp_verify_rows).
-                row_caches = [[c.extract(r) for c in cache] for r in range(rows)]
-                before = [rc[0].size() for rc in row_caches]
-                snapshots = [
-                    [(list(c.cache), c.left_padding, c.lengths) for c in rc]
-                    for rc in row_caches
-                ]
-                verify_states = [[{} for _ in cache] for _ in range(rows)]
+            if inputs_embeds is not None or input_ids.shape[0] != 1:
+                raise ValueError("DSpark verification requires one text decode row")
+            self._start_ngrams(cache, np.asarray(input_ids))
+            before = cache[0].size()
+            snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
+            verify_states = [{} for _ in cache]
         with a16_only() if verify else nullcontext():
             result = self._forward(
                 input_ids,
@@ -491,13 +494,8 @@ class DSparkMixin:
                 _dspark_prime=prime,
                 **kwargs,
             )
-        if verify and rows == 1:
+        if verify:
             cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
-        elif verify:
-            cache[0]._mtp_row_stashes = [
-                (input_ids[r : r + 1], snapshots[r], before[r], verify_states[r])
-                for r in range(rows)
-            ]
         if prime:
             logits, hidden = result
             if packed_batch is not None:

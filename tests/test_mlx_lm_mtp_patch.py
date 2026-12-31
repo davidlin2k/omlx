@@ -5446,6 +5446,58 @@ def test_clip_to_shared_window_aligns_rows_that_verify():
     assert waiting.drafts.shape[0] == 5
 
 
+def test_shared_rows_go_to_the_drafts_most_likely_to_be_reached():
+    from omlx.patches.deepseek_v41.mtp import ConfidenceCut
+
+    def widths(rows, *blocks):
+        states = []
+        for conf, copied, *queued in blocks:
+            state = bg._MtpState(uid=len(states), chain=True, copy_drafts=copied)
+            state.queue.extend(queued)
+            state.drafts = mx.arange(len(conf), dtype=mx.uint32)
+            state.draft_lps = bg._BlockRows([None] * len(conf), mx.array(conf))
+            state.depth_sizer = ConfidenceCut(0.5, 5)
+            states.append(state)
+        bg._clip_to_shared_rows(states, rows)
+        return [state.drafts.shape[0] for state in states]
+
+    def copy(length):
+        return [0.0] * length, True
+
+    sure, unsure = ([0.9] * 5, False), ([0.4, 0.9, 0.9], False)
+    assert widths(16, sure, unsure) == [5, 1]
+    assert widths(6, sure, unsure) == [3, 1]
+    assert widths(16, sure, unsure, copy(10)) == [2, 1, 10]
+    assert widths(16, copy(12), copy(3)) == [11, 3]
+    assert widths(16, copy(31), copy(31)) == [31, 31], "wide copies verify alone"
+    assert widths(6, sure, (*unsure, (1, None, "init"))) == [5, 3], "one does not verify"
+
+
+@pytest.mark.parametrize(
+    "setting, ragged",
+    [
+        ({}, True),
+        ({"mtp_shared_verify_rows": lambda: 0}, False),
+        ({"_omlx_cluster_mtp": object()}, False),
+        ({"_omlx_mtp_depth_fixed": True}, False),
+        ({"_omlx_mtp_depth": 1}, False),
+    ],
+    ids=["shared", "off_the_fused_kernels", "cluster", "fixed_depth", "one_draft"],
+)
+def test_requests_bring_their_own_widths_only_where_confidences_cut_blocks(
+    setting, ragged
+):
+    class Host:
+        _omlx_mtp_chain, _omlx_mtp_depth = True, 5
+        mtp_verify_rows_ragged = True
+        mtp_shared_verify_rows = staticmethod(lambda: 16)
+
+    model = Host()
+    vars(model).update(setting)
+    batch = SimpleNamespace(model=model, uids=[0, 1])
+    assert isinstance(bg._batch_policy_for_next(batch), StepPolicy) is ragged
+
+
 def test_initial_batch_forward_keeps_model_owned_sampled_rows_in_place(monkeypatch):
     class ModelOwnedCache:
         _omlx_mtp_batch_rollback_cache = True

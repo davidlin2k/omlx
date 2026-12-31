@@ -21,6 +21,8 @@ import time
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import accumulate
+from operator import mul
 from statistics import median
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -1606,6 +1608,20 @@ def _shared_verify_width(model: Any) -> int:
     return 0
 
 
+def _ragged_verify(model: Any) -> bool:
+    """Whether requests that verify together each bring the drafts their confidences keep."""
+    return (
+        any(
+            getattr(host, "mtp_verify_rows_ragged", False) is True
+            for host in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None))
+        )
+        and _resolve_mtp_chain_depth(model)[1] > 1
+        and not _mtp_depth_fixed(model)
+        and _cluster_mtp(model) is None
+        and _shared_verify_width(model) > 0
+    )
+
+
 def _batch_policy_for_next(gen_batch: Any):
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is None or policy.uids != tuple(gen_batch.uids):
@@ -1614,12 +1630,14 @@ def _batch_policy_for_next(gen_batch: Any):
             memory.retired(policy)
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
         width = _shared_verify_width(gen_batch.model)
+        ragged = _ragged_verify(gen_batch.model)
         if chain and width:
-            # Deeper blocks than one shared verify forward holds verify row by row.
-            depth = max(1, min(depth, width // len(gen_batch.uids) - 1))
+            # Deeper blocks than one shared verify forward holds verify row by row,
+            # unless the drafts' confidences choose the ones that get a row.
+            depth = max(1, min(depth, width // len(gen_batch.uids) - (not ragged)))
         depth = depth if chain else 1
         fixed = _mtp_depth_fixed(gen_batch.model)
-        if _packs_rows(gen_batch):
+        if ragged or _packs_rows(gen_batch):
             policy = StepPolicy(
                 gen_batch.uids,
                 depth,
@@ -3681,14 +3699,15 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             lps.append(lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
+        tops = mx.exp(mx.stack([lp.max(axis=-1) for lp in lps], axis=1))
         for r, (gen_batch, state, _, _, _) in enumerate(group):
             _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
-            state.draft_lps = [lp[r] for lp in lps]
+            state.draft_lps = _BlockRows([lp[r] for lp in lps], tops[r])
             state.draft_accept_lps = [
                 _accept_lp_for(samplers[r], lp[r : r + 1]).squeeze(0) for lp in lps
             ]
-            mx.async_eval(state.drafts)
+        mx.async_eval([(job[1].drafts, job[1].draft_lps.tops) for job in group])
 
 
 def _chain_next_drafts(
@@ -4187,6 +4206,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         state.verifies_alone = len(states) == 1
         state.batch_rows = len(states)
     drafter = _drafter_for(gen_batch.model)
+    ragged = _ragged_verify(gen_batch.model)
     total = None
     sharing = (
         isinstance(policy, StepPolicy)
@@ -4217,7 +4237,11 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                         else state.depth
                     ),
                 )
-    _clip_to_shared_window(states)
+    confidences = None
+    if ragged:
+        confidences = _clip_to_shared_rows(states, _shared_verify_width(gen_batch.model))
+    if confidences is None:
+        _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
     started = time.perf_counter()
     try:
@@ -4244,12 +4268,19 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         else 0.0
     )
     park = False
-    if total is not None and tuple(gen_batch.uids) == policy.uids:
+    if total is not None:
+        depths = [drafted for drafted, _ in batch_state.shared_rows]
+        confidences = [conf.tolist() for _, conf in batch_state.shared_rows]
+    if (
+        policy is not None
+        and confidences is not None
+        and not copied
+        and tuple(gen_batch.uids) == policy.uids
+    ):
         accepted = [
             state.stats.accepts - count for state, (_, count) in zip(states, previous)
         ]
-        depths = [drafted for drafted, _ in batch_state.shared_rows]
-        confidences = [conf.tolist() for _, conf in batch_state.shared_rows]
+        total = sum(depths) + len(depths)
         policy.observe_rows(total, confidences, elapsed)
         if elapsed is not None:
             logger.debug(
@@ -4849,6 +4880,50 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
         state.draft_accept_lps = clipped
     elif q:
         state.draft_accept_lps = list(q)[:limit]
+
+
+_COPY_CONFIDENCE = 0.99
+
+
+def _clip_to_shared_rows(states: List[_MtpState], rows: int) -> Optional[List[list]]:
+    """Clip each block to the drafts its request's sizer keeps, and all of them to ``rows``
+    rows by dropping the drafts least likely to be reached and accepted.
+
+    Returns the confidence of every draft the blocks held, or None, with the blocks as they
+    were, when a request has none or does not verify now, or when all of them copy too much
+    to share one forward.
+    """
+    if any(
+        state.queue
+        or not state.chain
+        or state.drafts is None
+        or state.depth_sizer is None
+        for state in states
+    ):
+        return None
+    if all(state.copy_drafts for state in states):
+        shortest = min(int(state.drafts.shape[0]) for state in states)
+        if (shortest + 1) * len(states) > rows:
+            return None
+    confidences = [
+        [_COPY_CONFIDENCE] * int(state.drafts.shape[0])
+        if state.copy_drafts
+        else _block_confidence(state)
+        for state in states
+    ]
+    if not all(confidences):
+        return None
+    reach = [list(accumulate(conf, mul)) for conf in confidences]
+    keep = [
+        len(conf) if state.copy_drafts else state.depth_sizer.choose(conf)
+        for state, conf in zip(states, confidences)
+    ]
+    while sum(keep) + len(keep) > rows and max(keep) > 1:
+        deep = [r for r, depth in enumerate(keep) if depth > 1]
+        keep[min(deep, key=lambda r: reach[r][keep[r] - 1])] -= 1
+    for state, depth in zip(states, keep):
+        _clip_block_drafts(state, depth)
+    return confidences
 
 
 def _clip_to_shared_window(states: List[_MtpState]) -> None:
