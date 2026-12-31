@@ -61,6 +61,7 @@ from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
+from .cache.deepseek_v41_delta import stores_replay
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
@@ -751,6 +752,15 @@ class _KeptTurnCache:
     keys: _CacheKeys
     layers: list[tuple[Any, dict[str, Any] | None]]
     nbytes: int
+    expires_at: float
+
+
+@dataclass
+class _KeptDecoderInput:
+    request_id: str
+    tokens: list[int]
+    keys: _CacheKeys
+    rows: tuple[mx.array, ...]
     expires_at: float
 
 
@@ -2184,6 +2194,8 @@ _POOL_RELEASE_WAIT_S = 2.0
 _POOL_RELEASE_POLL_S = 0.01
 _POOL_RELEASE_SLACK_BYTES = 256 * 1024**2
 _KEPT_TURN_CACHE_S = 600.0
+# Each holds 124 MB for DeepSeek V4.1 Flash.
+_KEPT_DECODER_INPUTS = 2
 
 
 def _graphics_residual() -> int | None:
@@ -2789,6 +2801,7 @@ class Scheduler:
 
     _DEFERRED_CLEAR_DELAY: int = 8
     _kept_turn_cache: _KeptTurnCache | None = None
+    _kept_decoder_inputs: tuple[_KeptDecoderInput, ...] = ()
     _GENERATION_OVERFLOW_PATTERN = "__next_prime overflow"
     _MAX_GENERATION_OVERFLOW_RETRIES = 1
 
@@ -7179,7 +7192,7 @@ class Scheduler:
         Returns:
             ``max(active, phys_footprint)`` after reclaim.
         """
-        self._kept_turn_cache = None
+        Scheduler._drop_kept_caches(self)
         Scheduler._clear_cache(self)
         return self._current_usage_bytes()
 
@@ -9282,6 +9295,7 @@ class Scheduler:
                 else {}
             ),
         )
+        self._keep_decoder_input(request, prompt_cache, total_tokens)
 
     def _resolve_generation_prompt_start(self, request: "Request") -> None:
         """Locate the generation prompt; accept it only if its tokens end the prompt."""
@@ -11892,24 +11906,77 @@ class Scheduler:
 
     @property
     def holds_kept_turn_cache(self) -> bool:
-        """Return whether a finished turn's cache is held for its next turn."""
-        return self._kept_turn_cache is not None
+        """Return whether state is held in memory only for a later request."""
+        return self._kept_turn_cache is not None or bool(self._kept_decoder_inputs)
+
+    def _drop_kept_caches(self) -> None:
+        self._kept_turn_cache = None
+        self._kept_decoder_inputs = ()
 
     def _kept_turn_cache_expired(self) -> bool:
-        kept = self._kept_turn_cache
-        return kept is not None and time.monotonic() >= kept.expires_at
+        kept = [k for k in (self._kept_turn_cache, *self._kept_decoder_inputs) if k]
+        return bool(kept) and time.monotonic() >= max(k.expires_at for k in kept)
 
     def _kept_turn_cache_serves(self, request: Request) -> bool:
         kept = self._kept_turn_cache
         if kept is None or request.bypass_prefix_cache:
             return False
-        end = len(kept.tokens)
+        return self._prompt_extends(request, kept.tokens, kept.keys)
+
+    def _prompt_extends(
+        self, request: Request, tokens: list[int], keys: _CacheKeys
+    ) -> bool:
+        end = len(tokens)
         prompt = request.prompt_token_ids
         return (
             len(prompt) > end
-            and list(prompt[:end]) == kept.tokens
-            and self._common_key_prefix_len(end, _cache_keys(request), kept.keys) == end
+            and list(prompt[:end]) == tokens
+            and self._common_key_prefix_len(end, _cache_keys(request), keys) == end
         )
+
+    def _keep_decoder_input(
+        self, request: Request, caches: list[Any], end: int
+    ) -> None:
+        layer = next(
+            (
+                c
+                for c in caches
+                if type(c).__name__ == "DeepseekV41Cache" and c.has_pending()
+            ),
+            None,
+        )
+        if layer is None or not stores_replay(
+            layer.replay_span, end, self.config.paged_cache_block_size
+        ):
+            return
+        kept = _KeptDecoderInput(
+            request_id=request.request_id,
+            tokens=list(request.prompt_token_ids[:end]),
+            keys=_cache_keys(request),
+            rows=layer.pending(),
+            expires_at=time.monotonic() + _KEPT_TURN_CACHE_S,
+        )
+        others = [
+            k for k in self._kept_decoder_inputs if k.request_id != kept.request_id
+        ]
+        self._kept_decoder_inputs = (*others, kept)[-_KEPT_DECODER_INPUTS:]
+
+    def _restore_decoder_input(
+        self, request: Request, caches: list[Any], end: int
+    ) -> None:
+        layer = next((c for c in caches if c.deferred is not None), None)
+        if layer is None:
+            return
+        for kept in self._kept_decoder_inputs:
+            if len(kept.tokens) == end and self._prompt_extends(
+                request, kept.tokens, kept.keys
+            ):
+                layer.deferred = None
+                layer.set_pending(kept.rows)
+                kept.expires_at = time.monotonic() + _KEPT_TURN_CACHE_S
+                others = [k for k in self._kept_decoder_inputs if k is not kept]
+                self._kept_decoder_inputs = (*others, kept)
+                return
 
     def _take_kept_turn_cache(self, cached_tokens: int) -> list[Any] | None:
         kept = self._kept_turn_cache
@@ -12415,6 +12482,10 @@ class Scheduler:
                     restore_cache = getattr(self.model, "restore_cache", None)
                     if restore_cache is not None:
                         reconstructed = restore_cache(reconstructed)
+                    if restore_args:
+                        self._restore_decoder_input(
+                            request, reconstructed, block_table.num_tokens
+                        )
                     request.prompt_cache = reconstructed
                     request.block_table = block_table
                     request.cached_tokens = block_table.num_tokens
@@ -13624,7 +13695,7 @@ class Scheduler:
         if not self._pending_pressure_clear:
             return False
         self._pending_pressure_clear = False
-        self._kept_turn_cache = None
+        Scheduler._drop_kept_caches(self)
         return True
 
     def _process_pending_reclaim(self) -> None:
@@ -17691,7 +17762,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
-        self._kept_turn_cache = None
+        self._drop_kept_caches()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
