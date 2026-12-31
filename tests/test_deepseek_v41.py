@@ -1035,6 +1035,18 @@ def test_engram_dedupes_prefill_rows_but_not_request_batches():
     chunk[0, 1] = chunk[0, 0]
     unique, inverse = dedupe_tuple_ids(chunk)
     assert unique.shape[0] == 11 and inverse is not None
+    np.testing.assert_array_equal(unique[inverse], chunk)
+
+
+def test_engram_dedupe_separates_tuples_that_share_a_key():
+    from omlx.patches.deepseek_v41.storage import _TUPLE_KEY, dedupe_tuple_ids
+
+    chunk = np.zeros((1, 12, 24), dtype=np.int64)
+    chunk[0, 0, 0] = _TUPLE_KEY.astype(np.int64)
+    chunk[0, 1, 1] = 1
+    unique, inverse = dedupe_tuple_ids(chunk)
+    assert unique.shape[0] == 3
+    np.testing.assert_array_equal(unique[inverse], chunk)
 
 
 def test_prefill_engram_dedupe_matches_undeduped(monkeypatch):
