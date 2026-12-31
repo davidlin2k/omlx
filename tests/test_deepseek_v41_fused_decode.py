@@ -1419,6 +1419,8 @@ def test_packed_head_keeps_every_bf16_value():
     values[17, 3], values[4095, 255] = 0.0, -1e-30
     w = mx.array(values).astype(mx.bfloat16)
     packed = head.PackedHead.pack(w)
+    held = sum(value.nbytes for _, value in tree_flatten(packed.parameters()))
+    assert packed.saved_bytes == w.nbytes - held > 0
     x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
     np.testing.assert_allclose(packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5)
     for rows in (1, 5):

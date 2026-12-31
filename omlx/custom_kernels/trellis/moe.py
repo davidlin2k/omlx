@@ -116,7 +116,7 @@ SELECT = r"""
     const uint e = sh ? 0u : idx[row * TOPK + s];
     const device uint4* wp = (const device uint4*)(sh ? wsh : w) + size_t(e) * (size_t(N / 16) * (K / 16) * W4);
     const uint ei = sh ? uint(NE) : e;
-    const device float* rsp = rs + size_t(ei) * N;
+    const device float* rsp = sh ? rssh : rs + size_t(e) * N;
     const device uint* osp = os + size_t(ei) * (N / 32);
     ISP_XP
     const int k0 = split * KR;
@@ -297,7 +297,7 @@ PRE_Z = r"""
     const int row0 = blk * ROWS + rb;
     float z[4];
     #pragma unroll
-    for (int q = 0; q < 4; ++q) z[q] = (64.0f * zp[rb + q] * 16777216.0f - centre * xsum_t) * rsp[row0 + q];
+    for (int q = 0; q < 4; ++q) z[q] = (64.0f * zp[rb + q] * 16777216.0f - centre * xsum_t) * (rsp[row0 + q] * norm[0]);
     fwht128_simd(z, lane);
     const uint sbb = (osp[row0 >> 5] >> (row0 & 31)) & 15u;
 """
@@ -480,8 +480,8 @@ GEMM_SIMD = r"""
         const int row = int(sgid) * (BM / 4) + rr;
         const float4 v = *(threadgroup float4*)(Cs + row * BN + 4 * slid);
         const float xr = xsr_t[row];
-        float z[4] = {(v.x - xr) * rsp[y_col + 4 * slid], (v.y - xr) * rsp[y_col + 4 * slid + 1],
-                      (v.z - xr) * rsp[y_col + 4 * slid + 2], (v.w - xr) * rsp[y_col + 4 * slid + 3]};
+        float z[4] = {(v.x - xr) * (rsp[y_col + 4 * slid] * cf[2]), (v.y - xr) * (rsp[y_col + 4 * slid + 1] * cf[2]),
+                      (v.z - xr) * (rsp[y_col + 4 * slid + 2] * cf[2]), (v.w - xr) * (rsp[y_col + 4 * slid + 3] * cf[2])};
         fwht128_simd(z, slid);
         if (row >= len) continue;
         const int p = start + row;
@@ -604,7 +604,7 @@ GEMM_NAX = r"""
                     for (short e = 0; e < 8; ++e) {
                         const short2 sc = BaseNAXFrag::get_coord();
                         const int r = i * 16 + sc.y + (e >> 2) * 8, cc = tn + j * 16 + sc.x + (e & 3);
-                        Cs[r * BN + cc] = (fr[e] - xsr_t[tm + r]) * rsp[y_col + cc];
+                        Cs[r * BN + cc] = (fr[e] - xsr_t[tm + r]) * (rsp[y_col + cc] * cf[2]);
                     }
                 }
             }
@@ -839,7 +839,7 @@ BATCH_DECODE = r"""
         out[mt] = p * NSPLIT + split;
     }
     const uint e = SHARED ? 0u : idx[unit];
-    const device float* rsp = rs + size_t(SHARED ? uint(NE) : e) * N + R * 16;
+    const device float* rsp = rs + size_t(e) * N + R * 16;
     const device uint4* tbase = (const device uint4*)w + (size_t(e) * (N / 16) + R) * (size_t(K / 16) * W4) + (split * KR >> 9) * (W4 * 32) + lane;
     uint4 cn = uint4(0u);
     uint pn = 0u, en[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -896,7 +896,7 @@ BATCH_DECODE_ROWS = (
         "zp[ZROW * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;",
         """{
                     const int o = 4 * g + int(lane >> 3);
-                    z[size_t(out[mt]) * N + R * 16 + o] = (64.0f * r1 * 16777216.0f - CENTRE * rotsum[in[mt]]) * rsp[o];
+                    z[size_t(out[mt]) * N + R * 16 + o] = (64.0f * r1 * 16777216.0f - CENTRE * rotsum[in[mt]]) * (rsp[o] * norm[0]);
                 }""",
     ).replace("ACC", "mt * 4")
     + r"""
@@ -1180,13 +1180,13 @@ def _decode_kernel(
         header += _renamed(codes.group_fma(shared_code, 1), "group_fma")
     outputs = ["y"]
     if mode == "gu":
-        inputs = ["w", "rs", "os", "wsh", "isg", "x", "idx", "gw", "mrows"]
+        inputs = ["w", "rs", "rssh", "norm", "os", "wsh", "isg", "x", "idx", "gw", "mrows"]
     elif mode == "gu_route":
-        inputs = ["w", "rs", "os", "wsh", "isg", "x", "logits", "gw", "mrows"]
+        inputs = ["w", "rs", "rssh", "norm", "os", "wsh", "isg", "x", "logits", "gw", "mrows"]
         outputs += ["inds", "scores"]
         header += TOPK_HEADER
     else:
-        inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
+        inputs = ["w", "rs", "rssh", "norm", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
     tag = "_".join(str(v).replace(".", "p") for v in activation)
     return live_rows.kernel(
@@ -1243,7 +1243,7 @@ def _batch_decode_kernel(code: str):
         source += re.sub(r"\bROWS\b", str(rows), body)
     return mx.fast.metal_kernel(
         name=f"omlx_trellis_moe_batch_decode_{code}",
-        input_names=["w", "rs", "rot", "rotsum", "idx", "picks", "mrows"],
+        input_names=["w", "rs", "norm", "rot", "rotsum", "idx", "picks", "mrows"],
         output_names=["z"],
         header=header,
         source=source.replace("CENTRE", codes.centre_literal(code)),
@@ -1348,31 +1348,24 @@ class MoEBlock:
             down.isign,
         )
         decode_scale = 1 / math.sqrt(128)
-        rs_gu, rs_dn = [gate_up.rscale.reshape(-1)], [down.rscale.reshape(-1)]
+        self.rs_gu, self.rs_dn = gate_up.rscale, down.rscale
         osd_gu, osd_dn = [self.os_gu.reshape(-1)], [self.os_dn.reshape(-1)]
         isd_dn = [self.is_dn.reshape(-1)]
-        self.prs_gu, self.prs_dn = (
-            gate_up.rscale * decode_scale,
-            down.rscale * decode_scale,
-        )
         if self.has_sh:
             self.wsh_gu, self.wsh_dn = shared.gate_up_words, shared.down_words
             self.ossh_gu, self.ossh_dn = shared.gate_up_osign, shared.down_osign
             self.gw = shared.gate_weight.reshape(-1).astype(mx.bfloat16)
-            rs_gu.append(shared.gate_up_rscale)
-            rs_dn.append(shared.down_rscale)
+            self.rssh_gu, self.rssh_dn = shared.gate_up_rscale, shared.down_rscale
             osd_gu.append(self.ossh_gu)
             osd_dn.append(self.ossh_dn)
             isd_dn.append(shared.down_isign)
-            self.prssh_gu = shared.gate_up_rscale * decode_scale
-            self.prssh_dn = shared.down_rscale * decode_scale
         else:
             self.wsh_gu, self.wsh_dn = self.v_gu, self.v_dn
             self.ossh_gu, self.ossh_dn = self.os_gu, self.os_dn
             self.gw = mx.zeros((1,), dtype=mx.bfloat16)
-            self.prssh_gu, self.prssh_dn = self.prs_gu, self.prs_dn
-        self.rs_gu = mx.concatenate(rs_gu) * (decode_scale / math.sqrt(self.rot_gu))
-        self.rs_dn = mx.concatenate(rs_dn) * (decode_scale / math.sqrt(self.rot_dn))
+            self.rssh_gu, self.rssh_dn = self.rs_gu, self.rs_dn
+        self.norm_gu = mx.array([decode_scale / math.sqrt(self.rot_gu)], mx.float32)
+        self.norm_dn = mx.array([decode_scale / math.sqrt(self.rot_dn)], mx.float32)
         self.osd_gu = mx.concatenate(osd_gu)
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
@@ -1382,8 +1375,10 @@ class MoEBlock:
             codes.threadgroup_centre(c, halves=not self.nax)
             for c in (code, self.shared_code)
         ]
-        self.cf_prefill = mx.array(centres, dtype=mx.float32)
-        self.cf_a8 = mx.array([codes.CENTRE[code] - 128, centres[1]], mx.float32)
+        self.cf_prefill = mx.array([*centres, decode_scale], mx.float32)
+        self.cf_a8 = mx.array(
+            [codes.CENTRE[code] - 128, centres[1], decode_scale], mx.float32
+        )
         self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, self.n_gu)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
@@ -1403,18 +1398,18 @@ class MoEBlock:
             "gw",
             "rs_gu",
             "rs_dn",
+            "rssh_gu",
+            "rssh_dn",
             "osd_gu",
             "osd_dn",
             "isd_dn",
-            "prs_gu",
-            "prs_dn",
-            "prssh_gu",
-            "prssh_dn",
         )
         for name in names:
             setattr(self, name, mx.contiguous(getattr(self, name)))
         mx.eval(
             *(getattr(self, name) for name in names),
+            self.norm_gu,
+            self.norm_dn,
             self.cf_prefill,
             self.cf_a8,
         )
@@ -1457,6 +1452,8 @@ class MoEBlock:
             inputs=[
                 self.v_gu,
                 self.rs_gu,
+                self.rssh_gu,
+                self.norm_gu,
                 self.osd_gu,
                 self.wsh_gu,
                 self.isg,
@@ -1486,6 +1483,8 @@ class MoEBlock:
             inputs=[
                 self.v_dn,
                 self.rs_dn,
+                self.rssh_dn,
+                self.norm_dn,
                 self.osd_dn,
                 self.isd_dn,
                 self.wsh_dn,
@@ -1548,18 +1547,18 @@ class MoEBlock:
 
     def _batch_launch(self, down, rot, rotsum, inds, picks, rows) -> list[mx.array]:
         if down:
-            k, kr, n, rs = self.inter, self.kr_dn, self.hidden, self.rs_dn
-            shared, routed = self.wsh_dn, self.v_dn
+            k, kr, n, norm = self.inter, self.kr_dn, self.hidden, self.norm_dn
+            shared, routed = (self.wsh_dn, self.rssh_dn), (self.v_dn, self.rs_dn)
         else:
-            k, kr, n, rs = self.hidden, self.kr, self.n_gu, self.rs_gu
-            shared, routed = self.wsh_gu, self.v_gu
+            k, kr, n, norm = self.hidden, self.kr, self.n_gu, self.norm_gu
+            shared, routed = (self.wsh_gu, self.rssh_gu), (self.v_gu, self.rs_gu)
         outputs = []
-        for words, code, sh, slots, tasks in (
+        for (words, rs), code, sh, slots, tasks in (
             (shared, self.shared_code, 1, rows, -(-rows // BATCH_ROWS) * 4),
             (routed, self.code, 0, rows * self.top_k, rows * self.top_k),
         ):
             outputs += _batch_decode_kernel(code)(
-                inputs=[words, rs, rot, rotsum, inds, picks, gemv.int_input(rows)],
+                inputs=[words, rs, norm, rot, rotsum, inds, picks, gemv.int_input(rows)],
                 template=[
                     ("K", k),
                     ("KR", kr),
@@ -1713,8 +1712,8 @@ class MoEBlock:
                 self.wsh_gu,
                 xr,
                 xs,
-                self.prs_gu,
-                self.prssh_gu,
+                self.rs_gu,
+                self.rssh_gu,
                 self.os_gu,
                 self.ossh_gu,
                 centres,
@@ -1766,8 +1765,8 @@ class MoEBlock:
                 self.wsh_dn,
                 hr,
                 hs,
-                self.prs_dn,
-                self.prssh_dn,
+                self.rs_dn,
+                self.rssh_dn,
                 self.os_dn,
                 self.ossh_dn,
                 centres,
