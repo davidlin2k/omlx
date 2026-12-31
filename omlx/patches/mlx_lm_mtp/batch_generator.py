@@ -37,7 +37,7 @@ from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
-from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
+from .batch_policy import BatchPolicy, ParkMemory, RowCosts, StepCosts, StepPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -1598,7 +1598,8 @@ _BATCH_PARK_MEMORY: Dict[int, Tuple[Any, Any]] = {}
 def _batch_park_memory(model: Any):
     entry = _BATCH_PARK_MEMORY.get(id(model))
     if entry is None or entry[0]() is not model:
-        entry = _BATCH_PARK_MEMORY[id(model)] = (weakref.ref(model), ParkMemory())
+        costs = RowCosts() if _ragged_verify(model) else StepCosts()
+        entry = _BATCH_PARK_MEMORY[id(model)] = (weakref.ref(model), ParkMemory(costs))
     return entry[1]
 
 

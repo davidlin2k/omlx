@@ -54,7 +54,12 @@ from omlx.patches.mlx_lm_mtp import (
     packed_rows,
     qwen35_model,
 )
-from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, StepCosts, StepPolicy
+from omlx.patches.mlx_lm_mtp.batch_policy import (
+    BatchPolicy,
+    RowCosts,
+    StepCosts,
+    StepPolicy,
+)
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.mlx_vlm_muse_glimmer_compat import (
     apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -8440,6 +8445,27 @@ def _timing_policy(uids, costs):
     return StepPolicy(uids, 7, costs)
 
 
+@pytest.mark.parametrize("requests", [2, 3, 4])
+def test_ordinary_decode_is_timed_only_when_drafts_stop_paying(requests):
+    policy = StepPolicy(range(requests), 4, RowCosts())
+
+    def decode(confidence, cycles, untimed=0):
+        for cycle in range(cycles):
+            if policy.needs_standard():
+                return cycle
+            # A V4.1 step on an M5 Ultra: a fixed part, the drafts and 2.75 ms per row.
+            drafts = 1 + cycle % 3 if confidence > 0.5 else 1
+            rows = requests * (1 + drafts)
+            policy.cycle_time_ms("mtp", 0.0, 0.0)
+            step = None if cycle < untimed else 20 + 2.75 * rows
+            policy.observe_rows(rows, [[confidence] * 4] * requests, step)
+        return cycles
+
+    # Cycles beside a prompt being read have no time of their own.
+    assert decode(0.85, 200, untimed=30) == 200
+    assert decode(0.45, 200) < 70
+
+
 def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
     costs = StepCosts()
     first = _timing_policy(range(4), costs)
@@ -8469,7 +8495,7 @@ def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
         later.observe_standard(30.0)
     assert settle(later, [unsure] * 4) == 8
     assert later.should_park()
-    for cycle in range(StepPolicy.SETTLED_CYCLES):
+    for cycle in range(StepCosts.SETTLED_CYCLES):
         cohort = StepPolicy(range(3), 7, costs)
         assert not cohort.needs_standard()
         cohort.cycle_time_ms("mtp", cycle, cycle + 1)
@@ -8479,7 +8505,7 @@ def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
 @pytest.mark.parametrize("confidence,timed", [(0.97, False), (0.3, True)])
 def test_drafts_that_win_clearly_are_not_paused_to_time_ordinary_decode(confidence, timed):
     policy = StepPolicy(range(4), 7, StepCosts())
-    for cycle in range(2 * StepPolicy.SETTLED_CYCLES):
+    for cycle in range(2 * StepCosts.SETTLED_CYCLES):
         assert timed or not policy.needs_standard()
         policy.cycle_time_ms("mtp", cycle, cycle + 1)
         policy.observe_rows(32, [[confidence] * 7] * 4, 30.0)

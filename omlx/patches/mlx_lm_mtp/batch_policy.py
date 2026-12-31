@@ -180,6 +180,8 @@ class StepCosts:
     DRIFT = 1.25
     LEAD_ROWS = 24
     TILE_ROWS = 8
+    CLEAR_GAIN = 2.0
+    SETTLED_CYCLES = 16
 
     def __init__(self):
         self.standard = {}
@@ -224,23 +226,34 @@ class StepCosts:
         return median(table[near]) * self._weight(rows) / self._weight(near)
 
 
+class RowCosts(StepCosts):
+    """``StepCosts`` of a model whose rows cost the same each, on top of a small fixed part.
+
+    Its steps take any row count, so it takes more cycles to know what one costs. The
+    estimate for ordinary decode is close, so a small gain over it is a clear one.
+    """
+
+    LEAD_ROWS = 4
+    TILE_ROWS = 1
+    CLEAR_GAIN = 1.15
+    SETTLED_CYCLES = 64
+
+
 class StepPolicy(BatchPolicy):
     """``BatchPolicy`` that sizes one verify for all requests of the cohort.
 
     Timing ordinary decode costs every request its drafts, and requests often
     join again within a cycle or two of a finish. The cohorts of one request count
-    share ``SETTLED_CYCLES`` cycles before one of them times it.
-    A step that beats ordinary decode by ``CLEAR_GAIN`` at its estimated cost starts
-    the count anew.
+    share the costs' ``SETTLED_CYCLES`` cycles before one of them times it.
+    A step that beats ordinary decode by the costs' ``CLEAR_GAIN`` at its estimated cost
+    starts the count anew.
     """
 
     HOPE = 1.25
-    SETTLED_CYCLES = 16
-    CLEAR_GAIN = 2.0
 
     def __init__(self, uids, max_depth, costs, *, fixed=False):
         super().__init__(uids, max_depth, fixed=fixed)
-        self.unsettled = costs.unsettled.pop(len(self.uids), self.SETTLED_CYCLES)
+        self.unsettled = costs.unsettled.pop(len(self.uids), costs.SETTLED_CYCLES)
         self.shared = costs
         self.confidences = None
         self.drifting = 0
@@ -310,8 +323,8 @@ class StepPolicy(BatchPolicy):
         self.decisions += 1
         score, plain = self._rows_score(total, len(confidences[0])), self.score(0)
         estimate = requests / self.shared.cycle_ms(requests, requests)
-        if self.unsettled and score > self.CLEAR_GAIN * estimate:
-            self.unsettled = self.SETTLED_CYCLES
+        if self.unsettled and score > self.shared.CLEAR_GAIN * estimate:
+            self.unsettled = self.shared.SETTLED_CYCLES
             self.shared.unsettled[requests] = self.unsettled
         self.losing = self.losing + 1 if score <= plain * 1.03 else 0
         clear = score < plain * _CLEAR_LOSS
@@ -342,11 +355,11 @@ class ParkMemory:
     its row count or fewer).
     """
 
-    def __init__(self):
+    def __init__(self, costs=None):
         self.clock = 0
         # rows -> (clock value the park ends at, cooldown of the next park)
         self._verdicts = {}
-        self.costs = StepCosts()
+        self.costs = costs or StepCosts()
 
     def tick(self):
         """Count one batched decode step (ordinary or MTP) of this model."""
