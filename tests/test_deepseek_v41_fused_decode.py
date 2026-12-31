@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import copy
 import sys
 import zlib
 from dataclasses import replace
@@ -1063,6 +1064,84 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
+def test_requests_of_unequal_length_share_verifies_as_others_join_finish_and_leave(monkeypatch):
+    """Each request brings a block of its own width to the shared verify and keeps its draft
+    context when another joins, finishes or is cancelled. It drafts what it would draft alone
+    and reproduces its own greedy decoding."""
+    batch_generator.apply()
+    model = _release_drafter("affine", dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    model.configure_mtp(True, 3)
+    model._omlx_mtp_commit_align = 7
+    prompts = [list(range(start, start + n)) for start, n in ((3, 9), (12, 14), (26, 5))]
+    limits = [60, 20, 60]
+    expected = []
+    for prompt, limit in zip(prompts, limits):
+        tokens, cache = [], model.make_cache()
+        for s in range(0, len(prompt) - 1, 4):
+            model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+        ids = mx.array([prompt[-1:]])
+        for _ in range(limit):
+            tokens.append(int(mx.argmax(model(ids, cache=cache)[0, -1]).item()))
+            ids = mx.array([[tokens[-1]]])
+        expected.append(tokens)
+
+    widths, context = [], {}
+    real_verify, real_jobs = type(model).mtp_verify_rows, batch_generator._dspark_draft_jobs
+
+    def verified(self, blocks, row_caches):
+        widths.append([block.shape[0] for block in blocks])
+        return real_verify(self, blocks, row_caches)
+
+    def drafted(jobs):
+        alone = [[copy.copy(item) for item in job[1].mtp_cache] for job in jobs]
+        real_jobs(jobs)
+        for (row, state, hidden, committed, _), cache in zip(jobs, alone):
+            if not state.copy_drafts:
+                logits, _ = model.dspark_forward(hidden, committed[-1:][None], cache, draft_length=3)
+                want = logits[0, 0] + model.dspark_markov(committed[-1:])[0][0]
+                want -= mx.logsumexp(want)
+                assert mx.allclose(state.draft_lps[0], want, rtol=0, atol=0.05)
+            request = uids.index(state.uid)
+            done = len(row.tokens[0]) - len(prompts[request]) + len(state.queue)
+            context[state.uid] = (done, state.mtp_cache[0].offset)
+            drafts = (expected[request][done : done + 3] + [0] * 3)[:3]
+            likely = 1 + (done + request) % 3
+            if done % 5 == 0:
+                drafts[likely - 1] ^= 1
+            state.drafts = mx.array(drafts, dtype=mx.uint32)
+            tops = mx.array([1.0] * likely + [0.1] * (3 - likely))
+            state.draft_lps, state.draft_accept_lps = batch_generator._BlockRows([None] * 3, tops), []
+            state.copy_drafts = False
+
+    monkeypatch.setattr(type(model), "mtp_verify_rows", verified)
+    monkeypatch.setattr(batch_generator, "_dspark_draft_jobs", drafted)
+    generator = BatchGenerator(
+        model, max_tokens=60, prefill_step_size=4, prefill_batch_size=1,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
+    uids, result = [], {}
+    try:
+        for step in range(200):
+            if step in (0, 6, 9):
+                uids += generator.insert([prompts[len(uids)]], max_tokens=[limits[len(uids)]])
+            for response in generator.next()[1]:
+                result.setdefault(response.uid, []).append(response.token)
+            if len(uids) == 3 and len(result.get(uids[2], ())) >= 30:
+                generator.remove([uids[2]])
+                break
+        while len(result[uids[0]]) < limits[0]:
+            for response in generator.next()[1]:
+                result.setdefault(response.uid, []).append(response.token)
+    finally:
+        generator.close()
+    assert any(len(rows) == 3 and len(set(rows)) > 1 for rows in widths), widths
+    for uid, prompt, (done, offset) in zip(uids, prompts, context.values()):
+        assert offset == len(prompt) + done - 1, "a draft context lost tokens"
+    for uid, want in zip(uids, expected):
+        assert result[uid] == want[: len(result[uid])]
+    assert [len(result[uid]) for uid in uids[:2]] == limits[:2]
+
+
 def _dspark_build(fmt="affine", **overrides):
     return build(
         fmt=fmt,
@@ -1109,8 +1188,8 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-def _release_drafter(**overrides):
-    model = _dspark_build("mxfp", **overrides)
+def _release_drafter(fmt="mxfp", **overrides):
+    model = _dspark_build(fmt, **overrides)
     for stage in model.mtp:
         att, ffn = stage.attn, stage.ffn
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
