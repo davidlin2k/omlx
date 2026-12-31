@@ -1474,6 +1474,31 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     assert float(mx.mean(mx.abs(y_part_nax.astype(mx.float32) - y_part_ref.astype(mx.float32))).item()) < 5e-4
 
 
+def test_attention_norms_in_one_launch_match_a_launch_for_each():
+    n, c = 3, SimpleNamespace(q_lora_rank=1280, head_dim=512, rope_head_dim=64, norm_eps=1e-20, hc_eps=1e-6)
+    rng = np.random.default_rng(5)
+    # Small integers: their squares add up exactly in every order.
+    qa, kv = (mx.array(rng.integers(-9, 10, (n, k)).astype(np.float32)).astype(mx.bfloat16) for k in (1280, 512))
+    qw, kw = (mx.array(rng.normal(1, 0.2, k).astype(np.float32)).astype(mx.bfloat16) for k in (1280, 512))
+    angle = mx.array(rng.uniform(0, 6, (n, 32)).astype(np.float32))
+    cos, sin = mx.cos(angle), mx.sin(angle)
+    att = SimpleNamespace(q_norm=SimpleNamespace(weight=qw), kv_norm=SimpleNamespace(weight=kw))
+    sums = [mx.square(v.astype(mx.float32)).reshape(n, -1, 32).sum(-1) for v in (qa, kv)]
+    qr, qrq, packed = decode_fused.attn_mid_nb(att, qa, kv, cos, sin, c)
+    want_qr, want_qrq = decode_fused._norm_quant(*decode_fused._normed(att.q_norm, qa, sums[0], c))
+    want_packed = decode_layer.kernel("kv_row_b")(
+        inputs=[kv, sums[1], kw, cos, sin, mx.array([c.norm_eps])],
+        template=[("HD", 512), ("RD", 64)],
+        grid=(512, n, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(n, 528)],
+        output_dtypes=[mx.uint8],
+    )[0]
+    assert mx.array_equal(qr, want_qr).item()
+    assert mx.array_equal(qrq, want_qrq).item()
+    assert mx.array_equal(packed, want_packed).item()
+
+
 @pytest.mark.parametrize(
     "index_topk,prefill_len",
     [

@@ -237,48 +237,49 @@ _GEMV_FP8 = r"""
 _ATTN_MID = r"""
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    threadgroup float red[32];
-    threadgroup float kvn[HD];
-    // ---- q_norm ----
-    float sq = 0.0f;
-    for (uint d = tid; d < uint(QR); d += 1024) { const float v = float(qa[d]); sq += v * v; }
+    constexpr uint QT = (QR + 1023) / 1024;
+    threadgroup float red[2][32], sumsq[2];
+    float q[QT], qw[QT], sq = 0.0f, sk = 0.0f;
+    for (uint i = 0; i < QT; ++i) {
+        const uint d = tid + 1024 * i;
+        q[i] = d < uint(QR) ? float(qa[d]) : 0.0f;
+        qw[i] = d < uint(QR) ? float(qnw[d]) : 0.0f;
+        sq += q[i] * q[i];
+    }
+    const bool in_kv = tid < uint(HD), tail = in_kv && tid >= uint(HD - RD);
+    const float k = in_kv ? float(kv[tid]) : 0.0f, kw = in_kv ? float(kvnw[tid]) : 0.0f;
+    const uint p = tail ? (tid - (HD - RD)) / 2 : 0;
+    const float cs = cosv[p], sn = sinv[p];
+    sk += k * k;
     sq = simd_sum(sq);
-    if (lane == 0) red[sg] = sq;
+    sk = simd_sum(sk);
+    if (lane == 0) { red[0][sg] = sq; red[1][sg] = sk; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) { float t = 0.0f; for (uint s = 0; s < 32; ++s) t += red[s]; red[0] = t; }
+    if (tid < 2) {
+        float t = 0.0f;
+        for (uint s = 0; s < 32; ++s) t += red[tid][s];
+        sumsq[tid] = t;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rq = rsqrt_mean_eps(red[0], float(QR), eps[0]);
+    // ---- q_norm ----
+    const float rq = rsqrt_mean_eps(sumsq[0], float(QR), eps[0]);
     for (uint d = tid; d < uint(QR); d += 1024) {
-        const float qb = float(bfloat16_t(float(qnw[d]) * (float(qa[d]) * rq)));
+        const float qb = float(bfloat16_t(qw[d / 1024] * (q[d / 1024] * rq)));
         qr[d] = bfloat16_t(qb);
         const float s = act_scale(max(simd_max(abs(qb)), 1e-4f));
         store_aq(qrq[d], act_quant_value(qb, s));
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // ---- kv_norm ----
-    float sk = 0.0f;
-    for (uint d = tid; d < uint(HD); d += 1024) { const float v = float(kv[d]); sk += v * v; }
-    sk = simd_sum(sk);
-    if (lane == 0) red[sg] = sk;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) { float t = 0.0f; for (uint s = 0; s < 32; ++s) t += red[s]; red[0] = t; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rk = rsqrt_mean_eps(red[0], float(HD), eps[0]);
-    for (uint d = tid; d < uint(HD); d += 1024) kvn[d] = float(bfloat16_t(float(kvnw[d]) * (float(kv[d]) * rk)));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // ---- RoPE on the last RD dims (adjacent pairs as complex numbers), bf16 ----
-    if (tid < uint(HD)) {
-        float v = kvn[tid];
-        if (tid >= uint(HD - RD)) {
-            const uint p = (tid - (HD - RD)) / 2;
-            const float a = kvn[tid & ~1u], b = kvn[tid | 1u];
-            const float cs = cosv[p], sn = sinv[p];
+    // ---- kv_norm, RoPE on the last RD dims (adjacent pairs as complex numbers), bf16 ----
+    if (in_kv) {
+        float v = float(bfloat16_t(kw * (k * rsqrt_mean_eps(sumsq[1], float(HD), eps[0]))));
+        const float other = simd_shuffle_xor(v, 1u);
+        if (tail) {
+            const float a = (tid & 1u) ? other : v, b = (tid & 1u) ? v : other;
             v = float(bfloat16_t((tid & 1u) ? a * sn + b * cs : a * cs - b * sn));
         }
         // ---- act_quant (32-groups) + packed window row ----
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        const float q = round_e4m3(clamp(v / s, -448.0f, 448.0f));
-        packed[tid] = e4m3_code(q);
+        packed[tid] = e4m3_code(round_e4m3(clamp(v / s, -448.0f, 448.0f)));
         if (lane == 0) packed[HD + tid / 32] = uchar(int((as_type<uint>(s) >> 23) & 255u));
     }
 """
