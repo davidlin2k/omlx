@@ -9,15 +9,19 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import tiny, tiny_ced
 
+import omlx.scheduler as scheduler_module
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from omlx.cache.deepseek_v41_delta import compact_snapshot, compact_state, restore_chain
 from omlx.cache.paged_cache import BlockTable, PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
+from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import apply_patch
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.model import Model
 from omlx.prefill_helper.adapters import adapter_for
-from omlx.scheduler import Scheduler, _BoundarySnapshotProvider
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler, SchedulerConfig, _BoundarySnapshotProvider
 
 META = ("deepseek_v41", "3", "2")
 
@@ -323,6 +327,146 @@ def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch, split):
                 assert calls.count(12) == len(expected_calls)
     finally:
         ssd.close()
+
+
+class _NumberTokenizer:
+    eos_token_id = 2
+    eos_token_ids = {2}
+
+    def encode(self, text, **kwargs):
+        return [int(t) for t in text.split()]
+
+    def decode(self, ids, **kwargs):
+        return " ".join(str(i) for i in ids)
+
+
+def _document(seed, tail):
+    # Two 24-token blocks, then a tail that is long enough to skip the decoder in
+    # front of it and short enough to need the decoder input of the block.
+    return [3 + (seed * i + i // 7) % 40 for i in range(48)] + [50 + tail, 41] * 3
+
+
+FIRST, SECOND, THIRD = 5, 9, 11
+EDITED = _document(FIRST, 0)[:24] + _document(FIRST, 1)[48:]
+
+
+@pytest.mark.parametrize(
+    ("prompts", "event", "cached", "replays"),
+    [
+        ([_document(FIRST, 0), _document(FIRST, 1)], None, 48, 0),
+        ([_document(FIRST, 0), EDITED], None, 24, 2),
+        ([_document(FIRST, 0), [61] + _document(FIRST, 1)[1:]], None, 0, 0),
+        (
+            [_document(FIRST, 0), _document(SECOND, 0), _document(FIRST, 1)],
+            None,
+            48,
+            0,
+        ),
+        (
+            [_document(seed, 0) for seed in (FIRST, SECOND, THIRD)]
+            + [_document(FIRST, 1)],
+            None,
+            48,
+            2,
+        ),
+        ([_document(FIRST, 0), _document(FIRST, 1)], "restart", 48, 2),
+        ([_document(FIRST, 0), _document(FIRST, 1)], "pressure", 48, 2),
+        ([_document(FIRST, 0), _document(FIRST, 1)], "idle", 48, 2),
+    ],
+    ids=[
+        "new_question",
+        "edited_message",
+        "changed_system_prompt",
+        "two_conversations",
+        "evicted",
+        "restart",
+        "memory_pressure",
+        "ten_idle_minutes",
+    ],
+)
+def test_scheduler_keeps_the_decoder_input_of_the_last_two_prompts(
+    tmp_path, monkeypatch, prompts, event, cached, replays
+):
+    apply_patch()
+    mx.random.seed(18)
+    model = Model(tiny_ced())
+    monkeypatch.setattr(Scheduler, "_ARRAYS_CACHE_BLOCK_SIZE", 24)
+    monkeypatch.setattr(Scheduler, "_detect_qwen35_prefill_floor", lambda self: 0)
+    if event == "idle":
+        monkeypatch.setattr(scheduler_module, "_KEPT_TURN_CACHE_S", 0.0)
+    calls, replayed = [], []
+    forward, restore = LanguageModel._forward, LanguageModel._restore_pending
+
+    def record(self, ids, cache=None, **kwargs):
+        out = forward(self, ids, cache=cache, **kwargs)
+        calls.append((ids.tolist(), np.asarray(out), [c.state[0][:7] for c in cache]))
+        return out
+
+    def count(self, rc, mid, *args):
+        before = len(calls)
+        restore(self, rc, mid, *args)
+        replayed.extend(calls[before:])
+        del calls[before:]
+
+    monkeypatch.setattr(LanguageModel, "_forward", record)
+    monkeypatch.setattr(LanguageModel, "_restore_pending", count)
+
+    def open_scheduler(folder):
+        return Scheduler(
+            VLMModelAdapter(model),
+            _NumberTokenizer(),
+            SchedulerConfig(
+                paged_cache_block_size=24,
+                prefill_step_size=12,
+                paged_ssd_cache_dir=str(tmp_path / folder),
+            ),
+        )
+
+    def last_request(folder, keep):
+        scheduler = open_scheduler(folder)
+        try:
+            for n, prompt in enumerate(prompts):
+                if keep and n == len(prompts) - 1 and event == "restart":
+                    scheduler.shutdown()
+                    scheduler = open_scheduler(folder)
+                elif keep and n == len(prompts) - 1 and event == "pressure":
+                    assert scheduler.holds_kept_turn_cache
+                    scheduler._reclaim_prefill_headroom()
+                    assert not scheduler.holds_kept_turn_cache
+                elif keep and n == len(prompts) - 1 and event == "idle":
+                    for _ in range(20):
+                        scheduler.step()
+                    assert not scheduler.holds_kept_turn_cache
+                if not keep:
+                    scheduler._kept_decoder_inputs = ()
+                request = Request(
+                    request_id=f"{folder}-{n}",
+                    prompt=prompt,
+                    sampling_params=SamplingParams(max_tokens=3, temperature=0.0),
+                )
+                calls.clear()
+                replayed.clear()
+                scheduler.add_request(request)
+                while not request.is_finished() or scheduler._pending_async_removes:
+                    scheduler.step()
+            return request, list(calls), len(replayed)
+        finally:
+            scheduler.shutdown()
+
+    kept, kept_calls, kept_replays = last_request("kept", True)
+    plain, plain_calls, _ = last_request("plain", False)
+    assert (kept.cached_tokens, kept_replays) == (cached, replays)
+    assert plain.cached_tokens == cached
+    assert kept.output_token_ids == plain.output_token_ids
+    assert len(kept_calls) == len(plain_calls)
+    for (ids, out, state), (plain_ids, plain_out, plain_state) in zip(
+        kept_calls, plain_calls
+    ):
+        assert ids == plain_ids
+        np.testing.assert_array_equal(out, plain_out)
+        for a, b in zip(state, plain_state):
+            for x, y in zip(a, b):
+                np.testing.assert_array_equal(x, y)
 
 
 def test_in_memory_boundary_compacts_and_rejects_corrupt_record():

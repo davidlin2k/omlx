@@ -2429,6 +2429,17 @@ class TestSchedulerQueryMethods:
         assert scheduler.holds_kept_turn_cache is False
         assert scheduler.has_requests() is False
 
+        scheduler._keep_turn_cache({"turn"}, request, [1, 2], [{}], [live])
+        later = scheduler_module._KeptDecoderInput("later", [1], None, (), now + 900)
+        scheduler._kept_decoder_inputs = (later,)
+        now += 600
+        scheduler.step()
+        assert scheduler._kept_turn_cache is None, "another's time keeps it alive"
+        assert scheduler._kept_decoder_inputs == (later,)
+        now += 300
+        scheduler.step()
+        assert scheduler.holds_kept_turn_cache is False
+
     def test_get_num_waiting(self, mock_model, mock_tokenizer):
         """Test get_num_waiting() returns correct count."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)

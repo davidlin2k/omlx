@@ -76,6 +76,17 @@ def compact_state(state, meta, start, end):
     return tuple(result)
 
 
+def stores_replay(span, token_count, block_size):
+    """Whether the block that ends at ``token_count`` is stored as tokens to replay."""
+    first, last, step = span
+    return (
+        last == token_count
+        and first <= token_count - block_size
+        and token_count % block_size == 0
+        and block_size % step == 0
+    )
+
+
 def compact_snapshot(extracted, token_count, block_size):
     """Compact temporary boundary files and in-memory boundary snapshots alike."""
     if token_count <= 0 or block_size <= 0:
@@ -83,16 +94,12 @@ def compact_snapshot(extracted, token_count, block_size):
     start = ((token_count - 1) // block_size) * block_size
     for layer in extracted:
         if layer.get("class_name") == CACHE_CLASS:
-            first, last, step = layer.get("replay_span", (0, 0, 0))
-            if (
-                last == token_count
-                and first <= start
-                and token_count % block_size == 0
-                and block_size % step == 0
-                and len(layer["state"]) == 11
+            span = layer.get("replay_span", (0, 0, 0))
+            if len(layer["state"]) == 11 and stores_replay(
+                span, token_count, block_size
             ):
                 layer["state"] = layer["state"][:7]
-                layer["meta_state"] = (*_REPLAY, layer["meta_state"][2], str(step))
+                layer["meta_state"] = (*_REPLAY, layer["meta_state"][2], str(span[2]))
             layer["state"] = compact_state(
                 layer["state"], layer.get("meta_state", ()), start, token_count
             )
