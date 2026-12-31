@@ -62,10 +62,10 @@ inline float4 whole4(X sub, P part, uint d) {
     for (int j = 0; j < PART; ++j) routed += load4(part + j * DIM + d);
     return float4(vec<bfloat16_t, 4>(routed + x));
 }
-template <typename K>
-inline float hc_pre4(K pre, const thread float4* v, device bfloat16_t* y) {
+template <typename K, typename Y>
+inline float hc_pre4(K pre, const thread float4* v, Y y) {
     const vec<bfloat16_t, 4> b = vec<bfloat16_t, 4>(pre[0] * v[0] + pre[1] * v[1] + pre[2] * v[2] + pre[3] * v[3]);
-    *(device vec<bfloat16_t, 4>*)y = b;
+    *y = b;
     return dot(float4(b), float4(b));
 }
 inline float rsqrt_mean_eps(float sumsq, float n, float eps) {
@@ -73,7 +73,21 @@ inline float rsqrt_mean_eps(float sumsq, float n, float eps) {
 }
 """
 
-_HEADER = _MOE_HEADER + _CODE_HEADER + _HC_HEADER
+_NORM_QUANT_HEADER = r"""
+// bf16(weight * (v * r)) and its act_quant, for 4 dims a lane and the 32-group over 8 lanes.
+template <typename Q>
+inline void norm_quant4(float4 v, float r, const device bfloat16_t* weight, device bfloat16_t* xn, device Q* xq) {
+    const vec<bfloat16_t, 4> xb = vec<bfloat16_t, 4>(load4(weight) * (v * r));
+    *(device vec<bfloat16_t, 4>*)xn = xb;
+    const float4 x = float4(xb), a = abs(x);
+    float m = max(max(a.x, a.y), max(a.z, a.w));
+    for (uint o = 1; o < 8; o *= 2) m = max(m, simd_shuffle_xor(m, o));
+    const float s = act_scale(max(m, 1e-4f));
+    for (int i = 0; i < 4; ++i) store_aq(xq[i], act_quant_value(x[i], s));
+}
+"""
+
+_HEADER = _MOE_HEADER + _CODE_HEADER + _HC_HEADER + _NORM_QUANT_HEADER
 
 _EXPAND = r"""
     const uint lane = thread_index_in_simdgroup, d = thread_position_in_grid.x * 4;
@@ -82,24 +96,41 @@ _EXPAND = r"""
     float4 v[4];
     if (POST) hc_post4<HC, DIM>(k + HC, whole4<DIM, PART>(sub, part, d), res, hout, d, v);
     else for (int i = 0; i < 4; ++i) v[i] = load4(res + i * DIM + d);
-    float sq = hc_pre4(k, v, y + d);
+    float sq = hc_pre4(k, v, (device vec<bfloat16_t, 4>*)(y + d));
     for (uint o = 1; o < 8; o *= 2) sq += simd_shuffle_xor(sq, o);
     if (lane % 8 == 0) sums[d / 32] = sq;
 """
 
 _NORM_QUANT = r"""
     const uint lane = thread_index_in_simdgroup, d = thread_position_in_grid.x * 4;
-    const float4 v = load4(y + d), w = load4(norm_w + d);
+    const float4 v = load4(y + d);
     float total = 0.0f;
     for (uint p = lane; p < uint(N / 32); p += 32) total += sums[p];
-    const float r = rsqrt_mean_eps(simd_sum(total), float(N), eps[0]);
-    const vec<bfloat16_t, 4> xb = vec<bfloat16_t, 4>(w * (v * r));
-    *(device vec<bfloat16_t, 4>*)(xn + d) = xb;
-    const float4 x = float4(xb), a = abs(x);
-    float m = max(max(a.x, a.y), max(a.z, a.w));
-    for (uint o = 1; o < 8; o *= 2) m = max(m, simd_shuffle_xor(m, o));
-    const float s = act_scale(max(m, 1e-4f));
-    for (int i = 0; i < 4; ++i) store_aq(xq[d + i], act_quant_value(x[i], s));
+    norm_quant4(v, rsqrt_mean_eps(simd_sum(total), float(N), eps[0]), norm_w + d, xn + d, xq + d);
+"""
+
+# expand and norm_quant in one launch, one threadgroup a row: the norm sees the whole row
+# after one barrier. SGS simdgroups of 128 dims each, taken in turn.
+_TURN = r"""
+    const uint lane = thread_index_in_simdgroup, q0 = simdgroup_index_in_threadgroup * 32 + lane;
+    threadgroup vec<bfloat16_t, 4> kept[DIM / 4];
+    threadgroup float sums[DIM / 32];
+    float k[POST ? MIX : HC];
+    for (int i = 0; i < (POST ? MIX : HC); ++i) k[i] = coef[i];
+    for (uint q = q0; q < uint(DIM / 4); q += SGS * 32) {
+        const uint d = q * 4;
+        float4 v[4];
+        if (POST) hc_post4<HC, DIM>(k + HC, whole4<DIM, PART>(sub, part, d), res, hout, d, v);
+        else for (int i = 0; i < 4; ++i) v[i] = load4(res + i * DIM + d);
+        float sq = hc_pre4(k, v, kept + q);
+        for (uint o = 1; o < 8; o *= 2) sq += simd_shuffle_xor(sq, o);
+        if (lane % 8 == 0) sums[d / 32] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint p = lane; p < uint(DIM / 32); p += 32) total += sums[p];
+    const float r = rsqrt_mean_eps(simd_sum(total), float(DIM), eps[0]);
+    for (uint q = q0; q < uint(DIM / 4); q += SGS * 32) norm_quant4(float4(kept[q]), r, norm_w + q * 4, xn + q * 4, xq + q * 4);
 """
 
 _KV_ROW = r"""
@@ -143,7 +174,7 @@ _OUT_EXPAND = r"""
                 float4 a, v[4];
                 for (int c = 0; c < 4; ++c) a[c] = float(bfloat16_t(acc[f][4 * i + c]));
                 hc_post4<HC, DIM>(k + HC, a, res + size_t(r) * HC * DIM, hout + size_t(r) * HC * DIM, d, v);
-                sq += hc_pre4(k, v, y + size_t(r) * DIM + d);
+                sq += hc_pre4(k, v, (device vec<bfloat16_t, 4>*)(y + size_t(r) * DIM + d));
             }
         }
         sq += simd_shuffle_xor(sq, 1u);
@@ -686,6 +717,8 @@ _O_MERGE_B = r"""
 _BATCHED_STRIDES = {
     "expand": {"res": "HC * DIM", "coef": "(POST ? (2 + HC) * HC : HC)", "sub": "(POST ? DIM : 0)", "part": "PART * DIM",
                "hout": "(POST ? HC * DIM : 0)", "y": "DIM", "sums": "DIM / 32"},
+    "turn": {"res": "HC * DIM", "coef": "(POST ? (2 + HC) * HC : HC)", "sub": "(POST ? DIM : 0)", "part": "PART * DIM",
+             "hout": "(POST ? HC * DIM : 0)", "xn": "DIM", "xq": "DIM"},
     "norm_quant": {"y": "N", "sums": "N / 32", "xn": "N", "xq": "N"},
     "kv_row": {"kv": "HD", "sums": "HD / 32", "cosv": "RD / 2", "sinv": "RD / 2", "packed": "HD + HD / 32"},
     "mix_coef": {"partial": "NPART * (MIX + 1)", "mix_out": "MIX"},
@@ -700,6 +733,7 @@ def kernel(name, formats=()):
     weight formats (decode_moe.weight_format) for the roles A, B (gemv pair) or W (wq_b)."""
     specs = {
         "expand": (["res", "coef", "sub", "part"], ["hout", "y", "sums"], _EXPAND),
+        "turn": (["res", "coef", "sub", "part", "norm_w", "eps"], ["hout", "xn", "xq"], _TURN),
         "norm_quant": (["y", "sums", "norm_w", "eps"], ["xn", "xq"], _NORM_QUANT),
         "kv_row": (["kv", "sums", "kvnw", "cosv", "sinv", "eps"], ["packed"], _KV_ROW),
         "mix_sums": (["h", "fn"], ["partial"], _MIX_SUMS),

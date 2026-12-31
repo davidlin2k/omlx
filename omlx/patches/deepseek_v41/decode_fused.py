@@ -298,13 +298,15 @@ def _out_nb(att, oq, c, tiles, mma, exact):
 
 
 def _ffn_nb(blk, normed, c, tiles, beside=()):
-    x, xq = _norm_quant(*normed)
+    """The feed-forward of ``normed``: the normed rows for trellis experts, else what
+    ``_norm_quant`` makes them from."""
     if isinstance(blk.ffn.experts, TrellisExperts):
-        idx, w = DM.route(blk.ffn, x, c)
+        idx, w = DM.route(blk.ffn, normed, c)
         block = blk.ffn.trellis_block()
         decode = block if blk.ffn.experts.offloaded else block.decode_batch
-        f, routed = decode(x, idx, w), None
+        f, routed = decode(normed, idx, w), None
     else:
+        x, xq = _norm_quant(*normed)
         # mlx: a launch waits for the whole command buffer that made its input.
         own_xq = _norm_quant(*normed)[1]
         f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, mma=tiles, xq=xq, normed=normed, own_xq=own_xq, beside=beside)
@@ -761,16 +763,24 @@ def _slots(out, routed):
     return 0 if routed is None else routed.size // out.size
 
 
-def _expand(residual, c):
+def _residual_io(residual, c):
+    """The kernel inputs and template of a residual, and the shape of the streams it expands to."""
     res, coef, out, routed = residual
-    n, hc, dim, posted = res.shape[0], c.hc_mult, c.dim, out is not None
+    n, hc, posted = res.shape[0], c.hc_mult, out is not None
+    return (
+        [res, coef, out if posted else _dummy(mx.bfloat16), _dummy(mx.float32) if routed is None else routed],
+        [("HC", hc), ("DIM", c.dim), ("MIX", (2 + hc) * hc), ("POST", posted), ("PART", _slots(out, routed))],
+        (n, hc * c.dim) if posted else (1,),
+    )
+
+
+def _expand(residual, c):
+    n, dim = residual[0].shape[0], c.dim
+    inputs, template, streams = _residual_io(residual, c)
     h, y, sums = DL.kernel("expand_b")(
-        inputs=[res, coef, out if posted else _dummy(mx.bfloat16), _dummy(mx.float32) if routed is None else routed],
-        template=[("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc), ("POST", posted), ("PART", _slots(out, routed))],
-        grid=(dim // 4, n, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(n, hc * dim) if posted else (1,), (n, dim), (n, dim // 32)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
-    return h if posted else res, y, sums
+        inputs=inputs, template=template, grid=(dim // 4, n, 1), threadgroup=(64, 1, 1),
+        output_shapes=[streams, (n, dim), (n, dim // 32)], output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+    return residual[0] if residual[2] is None else h, y, sums
 
 
 def _normed(norm, y, sums, c):
@@ -786,8 +796,14 @@ def _norm_quant(y, sums, weight, eps):
 
 
 def _turn(norm, residual, c):
-    h, y, sums = _expand(residual, c)
-    return *_norm_quant(*_normed(norm, y, sums, c)), h
+    n, dim = residual[0].shape[0], c.dim
+    inputs, template, streams = _residual_io(residual, c)
+    sgs = min(dim // 128, 32)
+    h, x, xq = DL.kernel("turn_b")(
+        inputs=[*inputs, norm.weight, _const((c.norm_eps,))], template=[*template, ("SGS", sgs)],
+        grid=(sgs * 32, n, 1), threadgroup=(sgs * 32, 1, 1),
+        output_shapes=[streams, (n, dim), (n, dim)], output_dtypes=[mx.bfloat16, mx.bfloat16, _aq_dtype()])
+    return x, xq, residual[0] if residual[2] is None else h
 
 
 def _q_kv_mixes(blk, x, xq, h, cos, sin, c, mma, exact):
@@ -800,7 +816,11 @@ def _attn_out(blk, oq, h, sums, c, tiles, mma, exact):
     # mlx: what an output needs is launched by its distance to it, so the sums run beside the attention.
     oq, coef = mx.depends(oq, sums), _mix_coef(blk, "attn", c, sums)
     if isinstance(att.wo_b, TrellisLinear) or blk._tensor_group is not None or not _on_tensor_units(att.wo_b, mma):
-        h, y, sums = _expand((h, coef, blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact)), None), c)
+        residual = h, coef, blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact)), None
+        if isinstance(blk.ffn.experts, TrellisExperts):
+            x, _, h = _turn(blk.ffn_norm, residual, c)
+            return x, h
+        h, y, sums = _expand(residual, c)
         return _normed(blk.ffn_norm, y, sums, c), h
     x, n, dim, hc, fmt = woa_nb(att, oq, c, tiles), oq.shape[0], c.dim, c.hc_mult, DM.weight_format(att.wo_b)
     k = att.wo_b.input_dims
@@ -1300,9 +1320,8 @@ def decode_block(blk, h, pre, cache, shared, start, c):
         oq = attention_core(att, x.reshape(-1), qr.reshape(-1), q, packed, cache, shared, start, cos.reshape(-1), sin.reshape(-1), c)
         return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, sums, c, True, mma, True), c, True, (1, 1), shared)
     a = decode_attention(att, x.reshape(-1), xq.reshape(-1), cache, shared, start, c)
-    h2, y, sums = _expand((h1, _mixes(blk, "attn", c, h1), blk.sum_ranks(a.reshape(1, -1)), None), c)
-    normed = _normed(blk.ffn_norm, y, sums, c)
+    x, _, h2 = _turn(blk.ffn_norm, (h1, _mixes(blk, "attn", c, h1), blk.sum_ranks(a.reshape(1, -1)), None), c)
     if isinstance(blk.ffn.experts, TrellisExperts):
-        return _ffn_half(blk, normed, h2, c, True, (1, 1), shared)
-    f = blk.sum_ranks(DM.fused_decode_moe(blk.ffn, _norm_quant(*normed)[0][None], c)[0][0])
+        return _ffn_half(blk, x, h2, c, True, (1, 1), shared)
+    f = blk.sum_ranks(DM.fused_decode_moe(blk.ffn, x[None], c)[0][0])
     return hand_on((h2, _mixes(blk, "ffn", c, h2), f, None), (1, 1), shared, c)
