@@ -256,8 +256,10 @@ def advance(batch, batch_state, total=None):
     limit = bg._shared_verify_width(batch.model) if host is not None else 0
     together = set()
     if limit and len(states) > 1:
-        # Each request verifies its own block, but blocks of one width share a forward.
-        by_width = defaultdict(list)
+        # Each request verifies its own block, but blocks that fit one forward share it,
+        # on most hosts only blocks of one width.
+        ragged = bg._ragged_verify(batch.model)
+        by_width = defaultdict(lambda: [[]])
         for index, state in enumerate(states):
             if (
                 not state.queue
@@ -265,13 +267,15 @@ def advance(batch, batch_state, total=None):
                 and state.next_main is not None
                 and state.drafts is not None
             ):
-                by_width[int(state.drafts.shape[0])].append(index)
-        for width, members in by_width.items():
-            per_forward = max(1, limit // (width + 1))
-            for start in range(0, len(members), per_forward):
-                chunk = members[start : start + per_forward]
-                if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
-                    together.update(chunk)
+                width = int(state.drafts.shape[0])
+                chunks = by_width[None if ragged else width]
+                held = sum(int(states[i].drafts.shape[0]) + 1 for i in chunks[-1])
+                if held + width + 1 > limit:
+                    chunks.append([])
+                chunks[-1].append(index)
+        for chunk in (chunk for chunks in by_width.values() for chunk in chunks):
+            if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
+                together.update(chunk)
     for index, uid in enumerate(batch.uids):
         state = batch_state.states[uid]
         if state.queue or index in together:
@@ -310,23 +314,26 @@ def _row_verify_host(model):
 
 
 def _verify_rows_together(batch, batch_state, host, indices, replacements):
-    """One verify forward for the requests at `indices` (equal draft widths), then
-    each request's own acceptance, rollback and next draft. False leaves them to the
-    per-request path."""
+    """One verify forward for the requests at `indices`, then each request's own
+    acceptance, rollback and next draft. False leaves them to the per-request path."""
     rows = [
         (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
         for index in indices
     ]
     states = [batch_state.states[batch.uids[index]] for index in indices]
-    width = int(states[0].drafts.shape[0]) + 1
+    blocks = [mx.concatenate([state.next_main, state.drafts]) for state in states]
     caches = [row.prompt_cache for _, row in rows]
-    if not host.mtp_verify_rows_ok(caches, width):
+    if not host.mtp_verify_rows_ok(caches, sum(int(block.shape[0]) for block in blocks)):
         return False
-    inputs = mx.stack(
-        [mx.concatenate([state.next_main, state.drafts]) for state in states]
-    )
     started = time.perf_counter()
-    logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
+    settled = [{}] * len(rows)
+    if bg._ragged_verify(batch.model):
+        logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
+        if bg._cluster_mtp(batch.model) is None:
+            settled = _settle_together([row for _, row in rows], states, logits)
+    else:
+        logits, hidden, caches = host.mtp_verify_rows(mx.stack(blocks), caches)
+        logits, hidden = mx.split(logits, len(rows)), mx.split(hidden, len(rows))
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):
@@ -336,15 +343,52 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
             row,
             state,
             # A verify-only cluster rank gets no hidden: it never drafts.
-            verify_result=(logits[i : i + 1], None if hidden is None else hidden[i : i + 1], None, None),
+            verify_result=(logits[i], hidden[i], None, None),
             verify_ms=verify_ms,
             draft_jobs=jobs,
+            **settled[i],
         )
         replacements[index] = row.prompt_cache
         batch._token_context[index] = row._token_context[0]
     if jobs:
         bg._dspark_draft_jobs(jobs)
     return True
+
+
+def _settle_together(rows, states, logits):
+    """Each request's acceptance packet for ``_run_verify_cycle_chain``, by one host
+    transfer. Empty for a request whose logits processors have to act first."""
+    packets = {}
+    for i, (row, state, logit) in enumerate(zip(rows, states, logits)):
+        k = int(state.drafts.shape[0])
+        if not k or bg._live_processors(bg._proc_list(row), k + 1) is not None:
+            continue
+        drafts = state.drafts.astype(mx.int32)
+        if bg._is_greedy(row):
+            targets = bg._greedy_targets(bg._logprobs(logit[0]))
+            accepted = mx.cumprod((targets[:k] == drafts).astype(mx.int32)).sum()
+            packets[i] = mx.concatenate([accepted.reshape(1), targets, drafts])
+        else:
+            packets[i] = bg._verify_stochastic_batch(
+                [bg._resolve_sampler(row)], logit, drafts[None], [state.draft_accept_lps]
+            )[0][0]
+    settled = [{} for _ in rows]
+    if not packets:
+        return settled
+    host, end = mx.concatenate(list(packets.values())).tolist(), 0
+    for i, packet in packets.items():
+        start, end = end, end + packet.size
+        if bg._is_greedy(rows[i]):
+            settled[i]["greedy_result"] = host[start:end]
+        else:
+            settled[i]["stochastic_result"] = bg._settled_verify(
+                host[start:end],
+                bg._resolve_sampler(rows[i]),
+                bg._logprobs(logits[i][0]),
+                states[i].drafts,
+                states[i].draft_accept_lps,
+            )
+    return settled
 
 
 def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:

@@ -746,15 +746,17 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
 @pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
 def test_requests_verified_together_match_their_batched_decode(fmt):
     """mtp_verify_rows gives each request bit for bit the logits that decoding the same
-    requests token by token as a batch gives, and after rolling back to the same accepted
-    count the caches continue exactly like that batch's."""
+    requests token by token as a batch gives, although their blocks differ in length, and
+    after rolling back to the same accepted count the caches continue exactly like that
+    batch's."""
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
     model = verify_exact(build(fmt=fmt, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
     # One request with a full window, one still filling it; different positions.
     prompts = [rng.integers(3, 60, 11).tolist(), rng.integers(3, 60, 2).tolist()]
-    blocks = [rng.integers(3, 60, 3).tolist() for _ in prompts]
+    blocks = [rng.integers(3, 60, 4).tolist() for _ in prompts]
+    lengths = [4, 2]
 
     def prefilled():
         caches = []
@@ -771,15 +773,18 @@ def test_requests_verified_together_match_their_batched_decode(fmt):
         return model(mx.array([[block[column]] for block in blocks]), cache=cache)[:, -1]
 
     sequential, accepted_only = batch(prefilled()), batch(prefilled())
-    expected = [decode(sequential, j) for j in range(3)]
+    expected = [decode(sequential, j) for j in range(4)]
     together = prefilled()
-    assert model.mtp_verify_rows_ok(together, 3)
-    logits, hidden, together = model.mtp_verify_rows(mx.array(blocks), together)
-    assert hidden.shape == (2, 3, 3 * model._config.dim)
-    for j, want in enumerate(expected):
-        assert mx.array_equal(logits[:, j], want).item(), f"row {j}"
-    for cache in together:
-        assert model.mtp_partial_rollback(cache, 1, 2)
+    assert model.mtp_verify_rows_ok(together, sum(lengths))
+    logits, hidden, together = model.mtp_verify_rows(
+        [mx.array(block[:n]) for block, n in zip(blocks, lengths)], together
+    )
+    assert [rows.shape for rows in hidden] == [(1, n, 3 * model._config.dim) for n in lengths]
+    for r, n in enumerate(lengths):
+        want = mx.stack([row[r] for row in expected[:n]])
+        assert mx.array_equal(logits[r][0], want).item(), f"request {r}"
+    for cache, n in zip(together, lengths):
+        assert model.mtp_partial_rollback(cache, 1, n - 1)
     for j in range(2):
         decode(accepted_only, j)
     together = batch(together)
@@ -940,9 +945,9 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
     together = []
     real = type(model).mtp_verify_rows
 
-    def counted(self, inputs, row_caches):
-        together.append(inputs.shape)
-        return real(self, inputs, row_caches)
+    def counted(self, blocks, row_caches):
+        together.append(len(blocks))
+        return real(self, blocks, row_caches)
 
     monkeypatch.setattr(type(model), "mtp_verify_rows", counted)
     model._omlx_mtp_commit_align = align
@@ -969,7 +974,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
                 break
     finally:
         generator.close()
-    assert together and max(shape[0] for shape in together) == count, "the requests must verify in one forward"
+    assert together and max(together) == count, "the requests must verify in one forward"
     assert anchored and all(anchored)
     for uid, want in zip(uids, expected):
         assert result[uid][:8] == want
@@ -1126,7 +1131,7 @@ def test_requests_activate_drafting_in_one_forward(monkeypatch):
         steps.append(1)
         return len(steps) % 4 == 0
 
-    monkeypatch.setattr(batch_policy.BatchPolicy, "needs_standard", needs_standard)
+    monkeypatch.setattr(batch_policy.StepPolicy, "needs_standard", needs_standard)
     generator = BatchGenerator(
         model, max_tokens=16, prefill_step_size=4, prefill_batch_size=2,
         sampler=lambda logits: mx.argmax(logits, -1),
@@ -1192,9 +1197,9 @@ with install_unequal_pipeline_plan(plan):
 stage.configure_mtp(True, 2, verify_only=rank != 0)
 together, accepted = [], []
 real = type(stage).mtp_verify_rows
-def counted(self, inputs, row_caches):
-    together.append(int(inputs.shape[0]))
-    return real(self, inputs, row_caches)
+def counted(self, blocks, row_caches):
+    together.append(len(blocks))
+    return real(self, blocks, row_caches)
 type(stage).mtp_verify_rows = counted
 share_result = ClusterMtpSync.share_cycle_result
 def recorded(self, *a):
@@ -1644,11 +1649,11 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
         assert mx.array_equal(lg_vs[j], solo_logits[0][j]).item(), f"verify solo vs decode_block step {j}"
 
     ver_bat = [make_prefilled(prompts[r]) for r in range(2)]
-    lg_vb, _, _ = model.mtp_verify_rows(mx.array([steps[0], steps[1]]), ver_bat)
+    lg_vb, _, _ = model.mtp_verify_rows([mx.array(steps[0]), mx.array(steps[1])], ver_bat)
     mx.eval(lg_vb)
     for r in range(2):
         for j in range(r_n):
-            assert mx.array_equal(lg_vb[r, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
+            assert mx.array_equal(lg_vb[r][0, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
 
 
 def test_nax_compress_and_index_wk_respect_quantize_input():
@@ -1771,7 +1776,7 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(ver_lg)
     assert mx.array_equal(ver_lg, solo_all).item()
 
-    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [c_b0, c_b1])
+    b2_lg, _, _ = model.mtp_verify_rows([mx.array(block_ids), mx.array(block_ids)], [c_b0, c_b1])
     mx.eval(b2_lg)
-    assert mx.array_equal(b2_lg[0], solo_all).item()
-    assert mx.array_equal(b2_lg[1], solo_all).item()
+    assert mx.array_equal(b2_lg[0][0], solo_all).item()
+    assert mx.array_equal(b2_lg[1][0], solo_all).item()

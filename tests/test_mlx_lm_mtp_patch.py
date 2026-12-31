@@ -5370,6 +5370,26 @@ def test_clip_to_shared_window_aligns_rows_that_verify():
     assert waiting.drafts.shape[0] == 5
 
 
+def test_shared_rows_go_to_the_drafts_most_likely_to_be_reached():
+    from omlx.patches.deepseek_v41.mtp import ConfidenceCut
+
+    def widths(rows, *blocks):
+        states = []
+        for conf, copied in blocks:
+            state = bg._MtpState(uid=len(states), chain=True, copy_drafts=copied)
+            state.drafts = mx.arange(len(conf), dtype=mx.uint32)
+            state.draft_lps = bg._BlockRows([None] * len(conf), mx.array(conf))
+            state.depth_sizer = ConfidenceCut(0.5, 5)
+            states.append(state)
+        bg._clip_to_shared_rows(states, rows)
+        return [state.drafts.shape[0] for state in states]
+
+    sure, unsure = ([0.9] * 5, False), ([0.4, 0.9, 0.9], False)
+    assert widths(16, sure, unsure) == [5, 1]
+    assert widths(6, sure, unsure) == [3, 1]
+    assert widths(16, sure, unsure, ([0.0] * 10, True)) == [2, 1, 10]
+
+
 def test_initial_batch_forward_keeps_model_owned_sampled_rows_in_place(monkeypatch):
     class ModelOwnedCache:
         _omlx_mtp_batch_rollback_cache = True
@@ -6591,7 +6611,7 @@ def test_dspark_keeps_its_block_over_shorter_copies(monkeypatch):
 def test_batch_policy_skips_copied_windows(monkeypatch):
     """Copied windows are not draft-depth decisions for the batch policy."""
     from omlx.patches.mlx_lm_mtp import context_copy
-    from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+    from omlx.patches.mlx_lm_mtp.batch_policy import StepPolicy
 
     previous = mlx_lm_mtp.is_mtp_active()
     try:
@@ -6610,20 +6630,20 @@ def test_batch_policy_skips_copied_windows(monkeypatch):
 
         copied_cycles, decisions = [], []
         verify = bg._run_verify_cycle_batched
-        mtp = BatchPolicy.observe_mtp
+        observe = StepPolicy.observe_rows
 
         def verify_batched(gen_batch, batch_state):
             states = [batch_state.states[uid] for uid in gen_batch.uids]
             copied_cycles.append(any(state.copy_drafts for state in states))
             return verify(gen_batch, batch_state)
 
-        def observe_mtp(self, depth, accepted, milliseconds, *, stable):
+        def observe_rows(self, total, confidences, milliseconds):
             decisions.append(copied_cycles[-1])
-            mtp(self, depth, accepted, milliseconds, stable=stable)
+            observe(self, total, confidences, milliseconds)
 
         monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
         monkeypatch.setattr(bg, "_run_verify_cycle_batched", verify_batched)
-        monkeypatch.setattr(BatchPolicy, "observe_mtp", observe_mtp)
+        monkeypatch.setattr(StepPolicy, "observe_rows", observe_rows)
         actual, _ = generate(model, prompts, [24, 24])
         assert actual == expected
         assert any(copied_cycles) and decisions
