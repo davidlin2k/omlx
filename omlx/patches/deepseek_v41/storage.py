@@ -53,6 +53,7 @@ _MLX_DTYPES = {
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 PAGE_IO_WORKERS = 48
 _READ_ROWS = getattr(quant_kernels._ext, "read_rows", None)
+_READ_WIDE = getattr(quant_kernels._ext, "read_wide", None)
 _PAGE_IO_POOL = ThreadPoolExecutor(
     max_workers=PAGE_IO_WORKERS, thread_name_prefix="v41-page-io"
 )
@@ -80,6 +81,10 @@ _MINCORE.restype = ctypes.c_int
 
 def _read_row_runs(fd, rows, base, row_bytes):
     """Copy rows in input order, one positional read per run of nearby rows."""
+    if _READ_WIDE is not None:
+        packed = np.empty((rows.size, row_bytes), dtype=np.uint8)
+        _READ_WIDE(fd, base, rows, packed)
+        return packed
     unique, inverse = np.unique(rows, return_inverse=True)
     index = np.arange(unique.size)
     first = np.ones(unique.size, dtype=bool)

@@ -3,14 +3,19 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
@@ -109,6 +114,62 @@ class ReadRows : public mx::Primitive {
   std::vector<std::shared_ptr<Table>> tables_;
 };
 
+// M5 Ultra: about 230K random reads a second and 14 GB/s, so reading through a
+// hole costs less than a second read until the hole reaches 64 KiB.
+constexpr int64_t kMaxGap = 64 * 1024;
+constexpr int64_t kMaxRead = 1024 * 1024;
+constexpr size_t kReaders = 16;
+
+void read_wide(int fd, int64_t base, const int64_t* rows, size_t count, size_t bytes, char* out) {
+  std::vector<uint32_t> order(count);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rows[a] < rows[b]; });
+  const auto sorted = [&](size_t i) { return rows[order[i]] * static_cast<int64_t>(bytes); };
+  // The first sorted row of each read, and the end.
+  std::vector<size_t> cuts{0};
+  for (size_t i = 1; i < count; ++i) {
+    if (sorted(i) - sorted(i - 1) > kMaxGap || sorted(i) - sorted(cuts.back()) >= kMaxRead) {
+      cuts.push_back(i);
+    }
+  }
+  cuts.push_back(count);
+
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  const auto work = [&] {
+    std::vector<char> buffer(kMaxRead + bytes);
+    for (size_t r; (r = next.fetch_add(1)) + 1 < cuts.size() && !failed;) {
+      const size_t first = cuts[r], last = cuts[r + 1];
+      const int64_t start = rows[order[first]];
+      const size_t length = (rows[order[last - 1]] - start + 1) * bytes;
+      for (size_t got = 0; got < length;) {
+        const auto n = ::pread(fd, buffer.data() + got, length - got, base + start * bytes + got);
+        if (n > 0) {
+          got += n;
+        } else if (n == 0 || errno != EINTR) {
+          failed = true;
+          return;
+        }
+      }
+      for (size_t i = first; i < last; ++i) {
+        std::memcpy(out + order[i] * bytes, buffer.data() + (rows[order[i]] - start) * bytes, bytes);
+      }
+    }
+  };
+  // Not dispatch_apply, which runs no more readers than the Mac has CPU cores.
+  std::vector<std::thread> readers;
+  for (size_t i = 1; i < std::min(kReaders, cuts.size() - 1); ++i) {
+    readers.emplace_back(work);
+  }
+  work();
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  if (failed) {
+    throw std::runtime_error("[read_wide] Cannot read the n-gram table's file.");
+  }
+}
+
 }
 
 void register_bindings(nb::module_& m) {
@@ -129,6 +190,25 @@ void register_bindings(nb::module_& m) {
       nb::arg("parts"),
       "Lazy uint8 rows [len(offsets), row_bytes] for each part (fd, offsets, row_bytes), all "
       "read in parallel when they are evaluated.");
+  m.def(
+      "read_wide",
+      [](int fd,
+         int64_t base,
+         nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> rows,
+         nb::ndarray<uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> out) {
+        if (out.shape(0) != rows.shape(0)) {
+          throw std::invalid_argument("[read_wide] out needs one row for each of rows.");
+        }
+        nb::gil_scoped_release release;
+        read_wide(
+            fd, base, rows.data(), rows.shape(0), out.shape(1), reinterpret_cast<char*>(out.data()));
+      },
+      nb::arg("fd"),
+      nb::arg("base"),
+      nb::arg("rows"),
+      nb::arg("out").noconvert(),
+      "Fill out [len(rows), row_bytes] with the rows of the table at file offset base, without "
+      "the GIL.");
 }
 
 }

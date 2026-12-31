@@ -1022,6 +1022,7 @@ def page_table(tmp_path):
 
 
 def test_parallel_pages_preserve_order_short_reads_and_warm_hits(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     reader, raw = page_table(tmp_path)
     original = storage.os.pread
     calls = []
@@ -1095,6 +1096,7 @@ def codable_table(tmp_path):
 
 
 def test_coded_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     embed, stored = codable_table(tmp_path)
     first_scale = embed._scales._start + stored[0].nbytes
     pread, offsets = storage.os.pread, []
@@ -1182,6 +1184,7 @@ def test_rows_read_while_scales_are_coded_match_and_ending_does_not_wait(
 
 
 def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     path = tmp_path / "scales.safetensors"
     raw = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64) % 120
     scales = np.arange(8192 * 2, dtype=np.uint8).reshape(8192, 2) % 100 + 60
@@ -1209,6 +1212,7 @@ def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
 
 
 def test_wide_mixed_reads_only_read_rows_on_new_pages(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     path = tmp_path / "mixed.safetensors"
     row_bytes = 519
     raw = np.random.default_rng(19).integers(0, 256, (4096, row_bytes), dtype=np.uint8)
@@ -1243,6 +1247,7 @@ def test_wide_mixed_reads_only_read_rows_on_new_pages(tmp_path, monkeypatch):
 
 
 def test_evicted_warm_pages_keep_only_that_tensor_on_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     path = tmp_path / "evicted.safetensors"
     weights = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64)
     scales = np.arange(8192, dtype=np.float16).reshape(8192, 1)
@@ -1289,7 +1294,30 @@ def test_evicted_warm_pages_keep_only_that_tensor_on_reads(tmp_path, monkeypatch
         reader.close()
 
 
+@pytest.mark.skipif(storage._READ_WIDE is None, reason="needs the built extension")
+def test_native_wide_reads_match_the_table_and_fail_on_a_short_file(tmp_path):
+    path, count = tmp_path / "wide.safetensors", 200_000
+    rng = np.random.default_rng(7)
+    raw = rng.integers(0, 2**16, (count, 40), dtype=np.uint16)
+    raw_safetensors(path, {"s": (raw, "BF16")})
+    reader, late = storage.TensorFile(path), storage.TensorFile(path)
+    # Repeats, dense runs, holes on both sides of the split size and both table ends.
+    rows = [rng.integers(0, count, 5000), np.arange(9000, 40000), [0, 0, count - 1, 820, 1641]]
+    rows = rng.permutation(np.concatenate(rows))[:36000].reshape(1500, 24)
+    try:
+        np.testing.assert_array_equal(reader.read("s", rows)[0], raw[rows])
+        with pytest.raises(IndexError):
+            reader.read("s", np.append(rows, count))
+        os.truncate(path, path.stat().st_size - 16)
+        with pytest.raises(RuntimeError, match="n-gram"):
+            late.read("s", np.arange(count))
+    finally:
+        reader.close()
+        late.close()
+
+
 def test_page_read_failure_drains_workers_before_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_WIDE", None)
     reader, _ = page_table(tmp_path)
     original = storage.os.pread
     entered, release, closing = Event(), Event(), Event()
