@@ -112,9 +112,9 @@ ROTATE = r"""
 
 ROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int m = int(threadgroup_position_in_grid.x);
-    const int b = int(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_grid.x % T;
+    const int m = int(thread_position_in_grid.x / T);
+    const int b = int(thread_position_in_grid.y);
     const int rb = b * ROT;
     const device uint16_t* xm = (const device uint16_t*)x + size_t(m) * K + rb;
     device half* om = (device half*)y + size_t(m) * K + rb;
@@ -485,9 +485,9 @@ UNROTATE = r"""
 
 UNROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int n = int(threadgroup_position_in_grid.x);
-    const int rb = int(threadgroup_position_in_grid.y) * ROT;
+    const uint tid = thread_position_in_grid.x % T;
+    const int n = int(thread_position_in_grid.x / T);
+    const int rb = int(thread_position_in_grid.y) * ROT;
     const device half4* xp = (const device half4*)(x + size_t(n) * K + rb + tid * 16);
     float v[16];
     #pragma unroll
@@ -642,6 +642,12 @@ GEMM_A8 = r"""
 """
 
 _KERNELS: dict = {}
+
+
+def rotate_threads(rot: int) -> int:
+    """Threads per threadgroup of the rotation kernels: one block of 512 or more
+    inputs, or several whole smaller blocks, so that no simdgroup runs half empty."""
+    return 256 if rot < 512 else rot // 16
 
 
 def rotate_kernel(small: bool):
@@ -831,7 +837,7 @@ class DensePrefill:
             inputs=[t, self.isign],
             template=[("K", self.k), ("ROT", ro)],
             grid=(self.n * (ro // 16), self.k // ro, 1),
-            threadgroup=(ro // 16, 1, 1),
+            threadgroup=(rotate_threads(ro), 1, 1),
             output_shapes=[(self.n, self.k)],
             output_dtypes=[mx.bfloat16],
         )
@@ -885,7 +891,7 @@ class DensePrefill:
             inputs=[x.view(mx.uint16), self.isign],
             template=[("K", self.k), ("ROT", ro)],
             grid=(m * (ro // 16), self.k // ro, 1),
-            threadgroup=(ro // 16, 1, 1),
+            threadgroup=(rotate_threads(ro), 1, 1),
             output_shapes=[(mp, self.k), (mp * (self.k // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )

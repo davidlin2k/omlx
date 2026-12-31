@@ -750,9 +750,9 @@ ACT_ROTATE = r"""
 
 ACT_ROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int m = int(threadgroup_position_in_grid.x);
-    const int b = int(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_grid.x % T;
+    const int m = int(thread_position_in_grid.x / T);
+    const int b = int(thread_position_in_grid.y);
     const int rb = b * ROT;
     const int ex = int(flat[order[m]]);
     const device uint* isp = isx + size_t(ex) * (K / 32);
@@ -1687,7 +1687,7 @@ class MoEBlock:
             inputs=[x.view(mx.uint16), self.isg],
             template=[("K", h), ("ROT", ro)],
             grid=(m * (ro // 16), h // ro, 1),
-            threadgroup=(ro // 16, 1, 1),
+            threadgroup=(gemm.rotate_threads(ro), 1, 1),
             output_shapes=[(m, h), (m * (h // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )
@@ -1756,7 +1756,7 @@ class MoEBlock:
                     ("HAS_SH", int(self.has_sh)),
                 ],
                 grid=(p * (rd // 16), i // rd, 1),
-                threadgroup=(rd // 16, 1, 1),
+                threadgroup=(gemm.rotate_threads(rd), 1, 1),
                 output_shapes=outputs,
                 output_dtypes=[mx.float16, mx.float32],
             )

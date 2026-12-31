@@ -986,6 +986,8 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     assert not prefill.expands(gemm.EXPAND_ROWS_SIMD - 1)
     assert prefill.expands(gemm.EXPAND_ROWS)
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
+    rotated = mx.concatenate([prefill.rotate(r[None])[0][:1] for r in x])
+    assert mx.array_equal(prefill.rotate(x)[0][:12], rotated)
     rows = mx.concatenate([linear(r[None]) for r in x])
     with exact_rows():
         assert mx.array_equal(linear(x), rows)
