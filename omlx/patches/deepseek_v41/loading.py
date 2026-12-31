@@ -17,6 +17,7 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.utils.file_cache import drop_cached
 from omlx.utils.hardware import get_total_memory_bytes
 
 from ...oqh import format as oqh_format
@@ -83,6 +84,9 @@ def _load_shard(path, skip=()):
         values = mx.load(_ShardWithoutKeys(reader, skip) if skip else reader)
         # File-object reads must finish before the descriptor is closed.
         mx.eval(values)
+        if nocache is not None:
+            # macOS: unaligned F_NOCACHE reads leave their pages in the cache.
+            drop_cached(reader.fileno())
     # CPU file reads alone do not submit GPU work. Establish Metal residency
     # while shards accumulate, before loading another large host-visible buffer.
     # Only a bounded slice is reduced; the checkpoint tensors remain unchanged.

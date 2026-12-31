@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resident/SSD equivalence and bounded Engram prefetch lifecycle."""
 
+import ctypes
 import json
+import mmap
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -993,6 +996,35 @@ def test_shard_reader_preserves_packed_bytes_after_close(tmp_path, monkeypatch):
         assert actual[name].dtype == value.dtype
         assert actual[name].shape == value.shape
         assert mx.array_equal(actual[name], value).item()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS file cache")
+def test_shard_leaves_no_second_copy_in_the_file_cache(tmp_path):
+    path = tmp_path / "unsaved.safetensors"
+    mx.save_safetensors(
+        str(path), {"a": mx.arange(3, dtype=mx.uint8), "b": mx.arange(1 << 20)}
+    )
+    written = path.read_bytes()
+
+    def cached_pages():
+        state = np.zeros(len(written) // mmap.PAGESIZE + 1, np.uint8)
+        with (
+            path.open("rb") as file,
+            mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as view,
+        ):
+            pages = np.frombuffer(view, np.uint8)
+            assert not storage._MINCORE(
+                ctypes.c_void_p(pages.ctypes.data),
+                ctypes.c_size_t(len(pages)),
+                state.ctypes.data_as(ctypes.c_void_p),
+            )
+            del pages
+        return int((state & 1).sum())
+
+    assert cached_pages() > 100
+    loading._load_shard(path)
+    assert cached_pages() == 0
+    assert path.read_bytes() == written
 
 
 def test_shard_reader_closes_on_invalid_checkpoint(tmp_path, monkeypatch):

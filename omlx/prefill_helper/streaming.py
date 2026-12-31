@@ -7,7 +7,6 @@ of chunks, into a few shared buffers that are filled while earlier layers run.
 
 from __future__ import annotations
 
-import ctypes
 import fcntl
 import math
 import mmap
@@ -27,6 +26,7 @@ import numpy as np
 from mlx.utils import tree_flatten
 
 from ..patches.moe_expert_offload import CheckpointExpertStore
+from ..utils.file_cache import drop_cached
 from .adapter import layer_tensors
 
 BUFFERS = 3
@@ -36,7 +36,6 @@ _THREADS = 12
 _PAGE = 16384
 _PIECE = 8 << 20
 _MIN_TENSOR_BYTES = 64 << 10
-_MS_INVALIDATE = 2
 _PROBE_SECONDS = 0.5
 _READERS = ThreadPoolExecutor(_THREADS, thread_name_prefix="omlx-layer-io")
 _LOCAL = threading.local()
@@ -82,23 +81,14 @@ def _read_piece(fd: int, offset: int, target: np.ndarray) -> None:
     np.copyto(target, staging[skip:needed])
 
 
-def _drop_cached(fd: int) -> None:
-    libc = ctypes.CDLL(None)
-    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as view:
-        pages = np.frombuffer(view, dtype=np.uint8)
-        # macOS: F_NOCACHE reads still return pages that are already cached.
-        libc.msync(pages.ctypes.data, len(pages), _MS_INVALIDATE)
-        del pages
-
-
 def read_rate(model_path: str | Path) -> float:
     """Bytes per second the model's disk delivers, measured on its files."""
     target = np.empty(_PIECE * _THREADS, dtype=np.uint8)
     done, began = 0, time.perf_counter()
     for path in sorted(Path(model_path).glob("*.safetensors")):
         with open(path, "rb") as file:
-            _drop_cached(file.fileno())
+            # macOS: F_NOCACHE reads still return pages that are already cached.
+            drop_cached(file.fileno())
             fcntl.fcntl(file, fcntl.F_NOCACHE, 1)
             for offset in range(0, os.path.getsize(path) - len(target), len(target)):
                 for future in _read(file.fileno(), offset, target):
