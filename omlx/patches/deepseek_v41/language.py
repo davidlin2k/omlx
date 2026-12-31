@@ -53,7 +53,7 @@ from .kernels import (
 from .mtp import DSparkMixin
 from .packed_attention import nax_packed_sparse_attention
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
-from .routing import combine_sorted_experts
+from .routing import combine_sorted_experts, select_experts
 
 
 @mx.compile
@@ -826,7 +826,26 @@ class Gate(nn.Module):
 
     def __call__(self, x, image_mask, sequence_start=False):
         c = self._config
-        raw = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / c.gate_temp
+        raw = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        if (
+            image_mask is None
+            and c.score_func not in ("softmax", "sigmoid")
+            and c.norm_topk_prob
+            and c.n_activated_experts > 1
+            and raw.shape[0] == 1
+            and raw.size
+            and mx.default_device() == mx.gpu
+        ):
+            bias = self.routing_bias()
+            return select_experts(
+                raw,
+                self.bias if sequence_start else bias,
+                bias,
+                c.gate_temp,
+                c.route_scale,
+                c.n_activated_experts,
+            )
+        raw = raw / c.gate_temp
         scores = (
             mx.softmax(raw, -1)
             if c.score_func == "softmax"

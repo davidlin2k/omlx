@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from omlx.patches.deepseek_v41.routing import combine_sorted_experts as combine
+from omlx.patches.deepseek_v41.routing import select_experts
 
 
 @pytest.mark.parametrize(
@@ -80,3 +81,22 @@ def test_moe_dispatch_preserves_sorted_reference(monkeypatch):
     np.testing.assert_array_equal(
         actual.astype(mx.float32), expected.astype(mx.float32)
     )
+
+
+@pytest.mark.parametrize("rows,experts,count", [(1, 384, 6), (333, 384, 6), (9, 128, 3)])
+def test_expert_selection_matches_the_separate_operations(rows, experts, count):
+    """Large, tiny and equal scores, and the bias of the first row."""
+    mx.random.seed(419)
+    logits = mx.random.normal((1, rows, experts)) * 8
+    logits[..., -4:] = mx.array([90.0, -90.0, 0.0, 0.0])
+    logits = mx.where(mx.arange(rows)[:, None] % 3 == 1, mx.round(logits), logits)
+    first, bias = mx.random.normal((2, experts)) * 0.1
+    bias = mx.where(mx.arange(experts) % 2 == 0, 0.0, bias)
+    scores = mx.sqrt(mx.logaddexp(logits / 1.7, 0))
+    ranked = scores + mx.where(mx.arange(rows)[:, None] > 0, bias, first)
+    ids = mx.argsort(-ranked, axis=-1)[..., :count]
+    weights = mx.take_along_axis(scores, ids, -1)
+    weights /= mx.sum(weights, -1, keepdims=True) + 1e-20
+    chosen, shares = select_experts(logits, first, bias, 1.7, 1.5, count)
+    assert mx.array_equal(chosen, ids)
+    assert mx.array_equal(shares, weights * 1.5)
