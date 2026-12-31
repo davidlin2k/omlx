@@ -159,6 +159,38 @@ def test_apply_patch_replaces_foreign_vendor_alias_and_warns(caplog):
             sys.modules[pkg] = saved
 
 
+def test_wide_prefill_norms_the_next_layers_input_with_the_same_bits(monkeypatch):
+    """Up to the midpoint a wide chunk mixes a layer's output and norms it for
+    the next layer in one launch; separate launches give the same arrays."""
+    model = v41_lang.LanguageModel(tiny(max_seq_len=512))
+    load_reference_weights(model)
+    tokens = mx.arange(300)[None, :] % 64
+    norms = []
+
+    def run(post_norm):
+        def spy(*args):
+            norms.append(args[-2])
+            return post_norm(*args)
+
+        monkeypatch.setattr(v41_lang, "hc_post_norm", spy)
+        cache = model.make_cache()
+        return [model(tokens, cache=cache)] + [v for c in cache for v in c.cache]
+
+    def separate(x, residual, post, comb, pre, weight, eps):
+        h = v41_lang.hc_post(x, residual, post, comb)
+        return h, v41_lang.hc_pre_norm(h, pre, weight, eps)
+
+    fused = run(v41_lang.hc_post_norm)
+    layers = model.layers
+    assert [id(w) for w in norms] == [
+        id(w)
+        for i, layer in enumerate(layers)
+        for w in (layer.ffn_norm.weight, *([layers[i + 1].attn_norm.weight] if i < 2 else []))
+    ]
+    for a, b in zip(fused, run(separate), strict=True):
+        assert mx.array_equal(a, b)
+
+
 def _v41_release_text_dict():
     """HF text_config keys of the released DeepSeek-V4.1-Flash shape (the
     subset the memory profile consumes)."""

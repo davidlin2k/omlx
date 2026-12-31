@@ -155,8 +155,7 @@ _PRE_NORM_SOURCE = r"""
         const uint d = tid + 256 * t;
         float value = 0.0f;
         if (d < D) {
-            for (uint i = 0; i < 4; ++i)
-                value = float(x[(row * 4 + i) * D + d]) * pre[row * 4 + i] + value;
+            STREAMS
             // The separate hc_pre output is rounded before normalization.
             value = float(T(value));
         }
@@ -179,13 +178,53 @@ _PRE_NORM_SOURCE = r"""
 """
 
 
+_READ_STREAMS = """for (uint i = 0; i < 4; ++i)
+                value = float(x[(row * 4 + i) * D + d]) * pre[row * 4 + i] + value;"""
+
+# The streams as _POST_SOURCE mixes them, stored and summed for the norm in one pass.
+_MIX_STREAMS = """float streams[4];
+            for (uint i = 0; i < 4; ++i) streams[i] = float(residual[(row * 4 + i) * D + d]);
+            const float added = float(x[row * D + d]);
+            for (uint j = 0; j < 4; ++j) {
+                float sum = 0.0f;
+                for (uint i = 0; i < 4; ++i) sum = fma(comb[row * 16 + i * 4 + j], streams[i], sum);
+                const T mixed = T(post[row * 4 + j] * added + sum);
+                h[(row * 4 + j) * D + d] = mixed;
+                value = float(mixed) * pre[row * 4 + j] + value;
+            }"""
+
+
+@cache
+def _post_norm_kernel():
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_hc_post_norm",
+        input_names=["x", "residual", "post", "comb", "pre", "weight", "eps"],
+        output_names=["h", "y"],
+        source=_PRE_NORM_SOURCE.replace("STREAMS", _MIX_STREAMS),
+        header="#pragma clang fp contract(off)\n",
+    )
+
+
+def fused_hc_post_norm(x, residual, post, comb, pre, weight, eps):
+    """``h = fused_hc_post(x, residual, post, comb)`` and ``fused_hc_pre_norm(h, pre, weight, eps)``."""
+    width = x.shape[-1]
+    return _post_norm_kernel()(
+        inputs=[x, residual, post, comb, pre, weight, mx.array([eps], mx.float32)],
+        template=[("T", x.dtype), ("D", width)],
+        grid=(x.size // width * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[residual.shape, x.shape],
+        output_dtypes=[x.dtype, x.dtype],
+    )
+
+
 @cache
 def _pre_norm_kernel():
     return mx.fast.metal_kernel(
         name="deepseek_v41_hc_pre_norm",
         input_names=["x", "pre", "weight", "eps"],
         output_names=["y"],
-        source=_PRE_NORM_SOURCE,
+        source=_PRE_NORM_SOURCE.replace("STREAMS", _READ_STREAMS),
         header="#pragma clang fp contract(off)\n",
     )
 

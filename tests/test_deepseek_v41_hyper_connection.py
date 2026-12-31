@@ -4,7 +4,12 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from omlx.patches.deepseek_v41.hyper_connection import fused_hc_projection
+from omlx.patches.deepseek_v41.hyper_connection import (
+    fused_hc_post,
+    fused_hc_post_norm,
+    fused_hc_pre_norm,
+    fused_hc_projection,
+)
 from omlx.patches.deepseek_v41.language import _hc_post_reference, hc_post
 
 
@@ -116,6 +121,23 @@ def test_pre_norm_fusion_cancellation_preserves_pre_reduction_order():
     np.testing.assert_allclose(
         actual.astype(mx.float32), expected.astype(mx.float32), rtol=0.008, atol=1e-7
     )
+
+
+@pytest.mark.parametrize(
+    "dtype,shape",
+    [(mx.bfloat16, (1, 300, 5120)), (mx.float16, (2, 3, 64)), (mx.float32, (1, 2, 513))],
+)
+def test_post_norm_fusion_matches_the_two_kernels(dtype, shape):
+    mx.random.seed(949)
+    x = mx.random.normal(shape).astype(dtype)
+    residual = mx.random.normal((*shape[:-1], 4, shape[-1])).astype(dtype)
+    post, pre = mx.random.uniform(shape=(2, *shape[:-1], 4)) * 2
+    comb = mx.softmax(mx.random.normal((*shape[:-1], 4, 4)), axis=-1)
+    weight = mx.random.uniform(shape=shape[-1:]).astype(dtype)
+    mixed = fused_hc_post(x, residual, post, comb)
+    h, y = fused_hc_post_norm(x, residual, post, comb, pre, weight, 1e-6)
+    assert mx.array_equal(h, mixed)
+    assert mx.array_equal(y, fused_hc_pre_norm(mixed, pre, weight, 1e-6))
 
 
 @pytest.mark.parametrize("shape", [(2, 3, 4, 64), (1, 300, 4, 256), (1, 3, 4, 5120)])

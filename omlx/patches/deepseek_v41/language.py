@@ -40,6 +40,7 @@ from .head import PackedHead, head_logits
 from .hyper_connection import (
     PROJECTION_WIDTH_MULTIPLE,
     fused_hc_post,
+    fused_hc_post_norm,
     fused_hc_pre_norm,
     fused_hc_projection,
     sinkhorn,
@@ -1065,8 +1066,8 @@ def hc_pre(x, pre):
     return mx.sum(x.astype(mx.float32) * pre[..., None], axis=-2).astype(x.dtype)
 
 
-def hc_pre_norm(x, pre, weight, eps):
-    if (
+def _fuses_pre_norm(x, pre, weight):
+    return (
         x.ndim == 4
         and x.size
         and x.shape[-2] == 4
@@ -1077,7 +1078,11 @@ def hc_pre_norm(x, pre, weight, eps):
         and weight.shape == (x.shape[-1],)
         and weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
         and mx.default_device() == mx.gpu
-    ):
+    )
+
+
+def hc_pre_norm(x, pre, weight, eps):
+    if _fuses_pre_norm(x, pre, weight):
         return fused_hc_pre_norm(x, pre, weight, eps)
     return norm(hc_pre(x, pre), weight, eps)
 
@@ -1090,8 +1095,8 @@ def _hc_post_reference(x, residual, post, comb):
     ).astype(x.dtype)
 
 
-def hc_post(x, residual, post, comb):
-    if (
+def _fuses_post(x, residual, post, comb):
+    return (
         x.ndim == 3
         and x.size
         and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
@@ -1102,9 +1107,21 @@ def hc_post(x, residual, post, comb):
         and post.dtype == mx.float32
         and comb.dtype == mx.float32
         and mx.default_device() == mx.gpu
-    ):
+    )
+
+
+def hc_post(x, residual, post, comb):
+    if _fuses_post(x, residual, post, comb):
         return fused_hc_post(x, residual, post, comb)
     return _hc_post_reference(x, residual, post, comb)
+
+
+def hc_post_norm(x, residual, post, comb, pre, weight, eps):
+    """h = hc_post(x, residual, post, comb), and hc_pre_norm(h, pre, weight, eps)."""
+    if _fuses_post(x, residual, post, comb) and _fuses_pre_norm(residual, pre, weight):
+        return fused_hc_post_norm(x, residual, post, comb, pre, weight, eps)
+    h = hc_post(x, residual, post, comb)
+    return h, hc_pre_norm(h, pre, weight, eps)
 
 
 class Block(nn.Module):
@@ -1156,7 +1173,9 @@ class Block(nn.Module):
         )
         return out if out is None else self.sum_ranks(out)
 
-    def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
+    def __call__(
+        self, h, pre, cache, shared, start, image_mask, ced_tail=None, next_norm=None
+    ):
         if (
             ced_tail is None
             and image_mask is None
@@ -1174,7 +1193,9 @@ class Block(nn.Module):
             and getattr(cache, "_mtp_verify_state", None) is not None
         ):
             return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
-        x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
+        x = shared.pop("normed", None)
+        if x is None:
+            x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
         attended = self.attend(x, cache, shared, start, ced_tail)
         if attended is None:
             return h, pre
@@ -1186,21 +1207,17 @@ class Block(nn.Module):
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
-        h = hc_post(attended, h, ao, ac)
+        h, x = hc_post_norm(
+            attended, h, ao, ac, ap, self.ffn_norm.weight, self.ffn_norm.eps
+        )
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
-        h = hc_post(
-            self.sum_ranks(
-                self.ffn(
-                    hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
-                    image_mask,
-                    start == 0,
-                )
-            ),
-            h,
-            fo,
-            fc,
+        ffn_out = self.sum_ranks(self.ffn(x, image_mask, start == 0))
+        if next_norm is None:
+            return hc_post(ffn_out, h, fo, fc), fp
+        h, shared["normed"] = hc_post_norm(
+            ffn_out, h, fo, fc, fp, next_norm.weight, next_norm.eps
         )
         return h, fp
 
@@ -2253,6 +2270,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     if ced_tail is not None and i > ced_mid:
                         query_start = start + end - begin - h.shape[1]
                     if i <= ced_mid or not skip_decoder:
+                        above = stage[j + 1][1] if j + 1 < len(stage) else None
                         h, pre = layer(
                             h,
                             pre,
@@ -2261,6 +2279,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             query_start,
                             image_mask,
                             ced_tail=self._decoder_rows(i, ced_tail, trims, skip_logits),
+                            next_norm=(
+                                above.attn_norm
+                                if prefill_backpressure
+                                and i < ced_mid
+                                and above is not None
+                                and "engram" not in above
+                                else None
+                            ),
                         )
                     if i == ced_mid and ced_tail is not None:
                         h, pre = _ced_decoder_input(
