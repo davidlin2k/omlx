@@ -604,12 +604,15 @@ def _update_index_keys(idx, keys, cache, shared, start, ratio, dtype, key_name="
 
 
 def _index_block(idx, x, qr, keys, cache, shared, start, ratio):
-    c, layer = idx._config, idx._layer
-    r_n = x.shape[1]
-    end = start + r_n
     _update_index_keys(idx, keys, cache, shared, start, ratio, x.dtype, key_name="block_index_k")
+    q, weights = _index_queries(idx, x, qr, range(start, start + x.shape[1]))
+    return _select_block(idx, q, weights, shared, start, ratio)
+
+
+def _select_block(idx, q, weights, shared, start, ratio):
+    """The selected indices of one request's block of queries from ``start``."""
+    c, layer = idx._config, idx._layer
     key = shared["block_index_k"]
-    q, weights = _index_queries(idx, x, qr, range(start, end))
     if not 0 <= c.candidate_source_layer < layer:
         ids, blocks = packed_index_topk(
             q, key, weights, start, ratio, c.index_topk,
@@ -662,14 +665,11 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, counts, c):
             )
         all_pos = [s + j for s, n in zip(starts, counts) for j in range(n)]
         q, weights = _index_queries(idx, x[None], qr[None], all_pos)
-        if layer == c.candidate_source_layer:
+        if layer == c.candidate_source_layer or index_rows_nax.supported(q):
             for r, sl in enumerate(rows):
-                ids, blocks = packed_index_topk(
-                    q[:, sl], tokens_list[r]["block_index_k"], weights[:, sl], starts[r], ratio, c.index_topk,
-                    block_count=c.candidate_topk_blocks, block_size=c.candidate_block_size,
+                tokens_list[r]["block_idx"] = _select_block(
+                    idx, q[:, sl], weights[:, sl], tokens_list[r], starts[r], ratio
                 )
-                tokens_list[r]["block_candidates"] = blocks
-                tokens_list[r]["block_idx"] = ids
         else:
             row_shareds = [
                 {
