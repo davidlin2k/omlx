@@ -216,6 +216,8 @@ def test_rope_kernel_matches_reference_rotation(shape, inverse):
     np.testing.assert_array_equal(np.asarray(actual[..., :-64]), np.asarray(x[..., :-64].astype(mx.float32)))
     fused = rope_activation(x, cos, sin, inverse, quantize=True)
     assert mx.array_equal(fused, quantize_activation(rope_activation(x, cos, sin, inverse))).item()
+    fp4 = rope_activation(x, cos, sin, inverse, quantize=True, bits=4)
+    assert mx.array_equal(fp4, quantize_activation(rope_activation(x, cos, sin, inverse), bits=4)).item()
     if len(shape) == 4:
         heads = mx.contiguous(x.transpose(0, 2, 1, 3))
         assert mx.array_equal(rope_activation(heads, cos, sin, inverse, True, heads_major=True), fused).item()

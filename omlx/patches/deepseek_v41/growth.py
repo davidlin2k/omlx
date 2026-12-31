@@ -63,14 +63,11 @@ def append(cache, slot, previous, values, start):
             and idle.shape[2:] == values.shape[2:]
             and idle.dtype == values.dtype
         ):
-            update = (
-                values
-                if valid == start
-                else mx.concatenate([previous[:, valid:start], values], 1)
-            )
-            # The registry no longer holds ``idle``, so this update can reuse
-            # its storage.
-            idle[:, valid:end] = update
+            # The registry no longer holds ``idle``, so these updates can reuse
+            # its storage. The first does not wait for ``values``.
+            if valid < start:
+                idle[:, valid:start] = previous[:, valid:start]
+            idle[:, start:end] = values
             buffer = idle
         del idle
     if buffer is None:

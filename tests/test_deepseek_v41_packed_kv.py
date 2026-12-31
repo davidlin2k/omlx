@@ -2,9 +2,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from omlx.patches.deepseek_v41.activation import rope_activation
+from omlx.patches.deepseek_v41.language import RMSNorm
+from omlx.patches.deepseek_v41.packed_kv import pack_compressed_rows
 from omlx.patches.deepseek_v41.quantization import (
     _pack_activation_reference,
     pack_activation,
+    quantize_activation,
 )
 
 FORMATS = [(8, 32, False), (4, 32, False), (4, 16, True)]
@@ -68,6 +72,43 @@ def test_packed_bytes_zero_and_rounding_ties(dtype, fmt):
     actual = pack_activation(x, *fmt)
     mx.eval(expected, actual)
     np.testing.assert_array_equal(np.array(actual), np.array(expected))
+    if fmt == (4, 32, False):
+        rows, bits = x[None], mx.uint32 if dtype == mx.float32 else mx.uint16
+        cos, sin = mx.ones((len(data), 8)), mx.zeros((len(data), 8))
+        expected = quantize_activation(rope_activation(rows, cos, sin), bits=4)
+        actual = rope_activation(rows, cos, sin, quantize=True, bits=4)
+        assert mx.array_equal(actual.view(bits), expected.view(bits)).item()
+
+
+@pytest.mark.parametrize(
+    "dim,ratio,held,dtype,fmt",
+    [
+        (512, 2, 0, mx.float32, (4, 16, True)),
+        (512, 2, 1, mx.float32, (4, 16, True)),
+        (512, 1, 0, mx.float32, (4, 16, True)),
+        (512, 1, 0, mx.bfloat16, (4, 16, True)),
+        (128, 1, 0, mx.bfloat16, (4, 32, False)),
+    ],
+)
+def test_compressed_rows_match_the_operations_they_merge(dim, ratio, held, dtype, fmt):
+    rng = np.random.default_rng(dim + 8 * ratio + held)
+    rows, used = 3, 3 * ratio
+    kv, gate = (mx.array(rng.normal(0, scale, (1, used + ratio - 1, dim)), dtype) for scale in (0.4, 3))
+    cos, sin = (mx.array(rng.uniform(-1, 1, (rows, 32)).astype(np.float32)) for _ in range(2))
+    norm = RMSNorm(dim, 1e-20)
+    norm.weight = mx.array(rng.normal(1, 0.3, dim).astype(np.float32)).astype(mx.bfloat16)
+    if ratio == 1:
+        pooled = kv
+    else:
+        k, g = (a[:, :used].reshape(1, rows, ratio, dim) for a in (kv, gate))
+        pooled = mx.sum(k * mx.softmax(g, axis=2), axis=2).astype(mx.bfloat16)
+    expected = norm(pooled)
+    actual, packed = pack_compressed_rows(
+        (kv[:, held:], None if ratio == 1 else gate[:, held:]), (kv[:, :held], gate[:, :held]) if held else None,
+        ratio, norm, cos, sin, mx.bfloat16, *fmt[1:],
+    )
+    assert actual.dtype == expected.dtype and mx.array_equal(actual, expected).item()
+    assert mx.array_equal(packed, pack_activation(rope_activation(expected, cos, sin), *fmt)).item()
 
 
 @pytest.mark.parametrize("shape", [(1, 0, 512), (2, 16)])

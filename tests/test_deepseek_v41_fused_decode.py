@@ -444,6 +444,9 @@ def test_batched_attention_reads_each_requests_selected_rows():
     for b, (kv, ids) in enumerate(parts):
         alone = decode_fused.split_attention(q[b], win[b : b + 1], kv, wi, ids, att.attn_sink, cos[b], sin[b], c)
         assert mx.array_equal(got[b], alone).item(), b
+    # Queries 1 and 2 as one part, the way a verify block hands them over.
+    parts[1:3] = [(kvs[0], mx.concatenate([parts[1][1], parts[2][1]], 1))]
+    assert mx.array_equal(decode_fused.window_attention_bq(att, q, win, parts, {}, cos, sin, c), got).item()
 
 
 def _aq(rng, nb, k):

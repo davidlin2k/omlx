@@ -171,7 +171,7 @@ def quantize_paired_swiglu_activation(pair, weights, dtype, limit):
 
 
 # RoPE on the last RD dims of each D-wide row (adjacent pairs, fp32, result in the input dtype);
-# QUANT then applies act_quant to the rotated row. Thread t owns 8 contiguous elements of the
+# QUANT (8 or 4 bits) then applies act_quant to the rotated row. Thread t owns 8 contiguous elements of the
 # [B, L, ROW / D, D] output, so an act_quant group of 32 is 4 adjacent lanes. HEADS_MAJOR reads
 # x as [B, ROW / D, L, D] (the native attention output) without a transposing copy.
 _ROPE_SOURCE = r"""
@@ -200,16 +200,24 @@ _ROPE_SOURCE = r"""
     }
     // act_quant (kernel.py): amax over the 32-group held by 4 adjacent lanes, ue8m0 scale,
     // E4M3 round to nearest even, as _SCALE / _ROUND above.
+    constexpr float limit = QUANT == 8 ? 448.0f : 6.0f;
     float amax = 0.0f;
     for (int j = 0; j < 8; ++j) amax = max(amax, abs(v[j]));
     amax = max(amax, simd_shuffle_xor(amax, 1u));
-    amax = max(max(amax, simd_shuffle_xor(amax, 2u)), 1e-4f);
-    const uint scale_bits = as_type<uint>(amax * (1.0f / 448.0f));
+    amax = max(max(amax, simd_shuffle_xor(amax, 2u)), QUANT == 8 ? 1e-4f : as_type<float>(0x01C00000u));
+    const uint scale_bits = as_type<uint>(amax * (1.0f / limit));
     const int scale_exponent = int((scale_bits >> 23) & 0xFFu) - 127 + int((scale_bits & 0x7FFFFFu) != 0u);
     const float scale = as_type<float>(uint(scale_exponent + 127) << 23);
     for (int j = 0; j < 8; ++j) {
-        const float scaled = clamp(v[j] / scale, -448.0f, 448.0f);
+        const float scaled = clamp(v[j] / scale, -limit, limit);
         const float a = abs(scaled);
+        if (QUANT == 4) {
+            // E2M1, ties to the even code (quantization._quantize_activation); MLX sign(-0) is +0.
+            const float q = a <= 0.25f ? 0.0f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.0f : a < 1.75f ? 1.5f
+                          : a <= 2.5f ? 2.0f : a < 3.5f ? 3.0f : a <= 5.0f ? 4.0f : 6.0f;
+            y[i + j] = T(float(int(scaled > 0.0f) - int(scaled < 0.0f)) * q * scale);
+            continue;
+        }
         const int step_exponent = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
         const float step = as_type<float>(uint(step_exponent + 127) << 23);
         y[i + j] = T(sign(scaled) * min(rint(a / step) * step, 448.0f) * scale);
@@ -272,9 +280,10 @@ def _rope_kernel(grouped=False):
 
 
 def rope_activation(
-    x, cos, sin, inverse=False, quantize=False, heads_major=False, groups=0
+    x, cos, sin, inverse=False, quantize=False, heads_major=False, groups=0, bits=8
 ):
     """_ROPE_SOURCE for cos / sin [L, RD / 2] (fp32); see language.rope for the arguments.
+    ``bits`` of 4 quantizes to FP4 (only without ``groups``).
 
     When ``groups > 0``, ``x`` is 4D ([B, H, L, D] if ``heads_major`` else [B, L, H, D])
     and the output is emitted directly in grouped [B, groups, L, (H / groups) * D] order
@@ -311,7 +320,7 @@ def rope_activation(
             ("RD", rd),
             ("ROW", x.size // (x.shape[0] * length)),
             ("INVERSE", bool(inverse)),
-            ("QUANT", bool(quantize)),
+            ("QUANT", bits if quantize else 0),
             ("HEADS_MAJOR", bool(heads_major)),
         ],
         grid=(x.size // 8, 1, 1),

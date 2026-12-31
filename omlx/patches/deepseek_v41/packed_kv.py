@@ -10,6 +10,8 @@ _SOURCE = r"""
  if (d >= D) return;
  const uint lane = thread_index_in_simdgroup;
  const float v = float(x[row * D + d]);
+"""
+_PACK = r"""
  auto power2 = [](int e) { return as_type<float>(uint(e + 127) << 23); };
  auto round8 = [&](float a) {
    float b = min(abs(a), 448.0f);
@@ -60,6 +62,52 @@ _SOURCE = r"""
  if (lane % G == 0) y[row * WIDTH + BYTES + d / G] = sb;
 """
 
+# One threadgroup a row, in the arithmetic of the MLX operations it stands for:
+# - the softmax over the RATIO projected rows of a compressed one, their weighted sum in T
+# - RMSNorm, whose fp32 sum adds 4 of every 128 values in a lane, then the lanes of a SIMD group
+# - RoPE as in activation._ROPE_SOURCE
+_COMPRESSED_ROWS = r"""
+ const uint d = thread_position_in_grid.x, row = thread_position_in_grid.y, lane = thread_index_in_simdgroup;
+ threadgroup T pooled[D];
+ threadgroup float squares;
+ float n;
+ {
+   #pragma clang fp contract(off)
+   if (RATIO == 1) pooled[d] = T(kv[row * D + d]);
+   else {
+     float k[RATIO], g[RATIO], top = -INFINITY, total = 0.0f, sum = 0.0f;
+     for (int r = 0; r < RATIO; ++r) {
+       const int from = int(row) * RATIO + r - HELD;
+       k[r] = from < 0 ? held_kv[(from + HELD) * D + d] : kv[from * D + d];
+       g[r] = from < 0 ? held_gate[(from + HELD) * D + d] : gate[from * D + d];
+       top = max(top, g[r]);
+     }
+     for (int r = 0; r < RATIO; ++r) total += g[r] = metal::precise::exp(g[r] - top);
+     for (int r = 0; r < RATIO; ++r) sum += k[r] * (g[r] / total);
+     pooled[d] = T(sum);
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   if (simdgroup_index_in_threadgroup == 0) {
+     float s = 0.0f;
+     for (uint i = lane * 4; i < D; i += 128)
+       for (uint j = i; j < i + 4; ++j) s = float(pooled[j]) * float(pooled[j]) + s;
+     s = simd_sum(s);
+     if (lane == 0) squares = s;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   n = float(T(float(pooled[d]) * metal::precise::rsqrt(squares * (1.0f / D) + eps[0]) * float(weight[d])));
+ }
+ normed[row * D + d] = T(n);
+ float v = n;
+ if (d >= uint(D - RD)) {
+   const uint p = row * (RD / 2) + (d - (D - RD)) / 2;
+   const float cs = cosv[p], sn = sinv[p], other = simd_shuffle_xor(n, 1u);
+   const float a = (d & 1u) ? other : n, b = (d & 1u) ? n : other;
+   v = float((d & 1u) ? T(a * sn + b * cs) : T(a * cs - b * sn));
+ }
+""" + _PACK
+_SOURCE += _PACK
+
 
 @mx.compile
 def _reference_minimum(x, bits, e4m3_scale):
@@ -106,3 +154,44 @@ def fused_pack_activation(x, bits=8, group_size=32, e4m3_scale=False):
         output_shapes=[(*x.shape[:-1], width)],
         output_dtypes=[mx.uint8],
     )[0]
+
+
+@cache
+def _compressed_rows_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_compressed_rows",
+        input_names=["kv", "gate", "held_kv", "held_gate", "weight", "eps", "cosv", "sinv"],
+        output_names=["normed", "y"],
+        source=_COMPRESSED_ROWS,
+    )
+
+
+def pack_compressed_rows(new, held, ratio, norm, cos, sin, dtype, group_size, e4m3_scale):
+    """``x = norm(rows)`` and ``pack_activation(rope(x), 4, group_size, e4m3_scale)``.
+
+    ``new``: (kv, gate) [1, N, D], and ``held`` the same of up to ratio - 1 rows before them.
+    A row is the sum over ``ratio`` rows of kv weighted by the softmax of gate, in ``dtype``,
+    or without a gate the row of kv. ``cos`` / ``sin`` [L, RD / 2]: the RoPE of the L rows."""
+    kv, gate = new
+    rows, dim, rd = cos.shape[0], kv.shape[-1], cos.shape[-1] * 2
+    assert dim % 128 == 0, "a SIMD group sums the squares, 4 a lane at a time"
+    if gate is None:
+        gate, dtype = kv, kv.dtype
+    return _compressed_rows_kernel()(
+        inputs=[kv, gate, *(held or new[:1] * 2), norm.weight, mx.array([norm.eps]), cos, sin],
+        template=[
+            ("T", dtype),
+            ("D", dim),
+            ("RD", rd),
+            ("RATIO", ratio),
+            ("HELD", held[0].shape[1] if held else 0),
+            ("BITS", 4),
+            ("G", group_size),
+            ("E4S", e4m3_scale),
+            ("MIN_BITS", _minimum_bits(4, e4m3_scale)),
+        ],
+        grid=(dim, rows, 1),
+        threadgroup=(dim, 1, 1),
+        output_shapes=[(1, rows, dim), (1, rows, dim // 2 + dim // group_size)],
+        output_dtypes=[dtype, mx.uint8],
+    )
