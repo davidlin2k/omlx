@@ -884,6 +884,46 @@ def test_conversion_loading_and_image_path(tmp_path):
     model.close()
 
 
+def test_deferred_vision_encoder_loads_with_the_first_image(tmp_path):
+    from mlx.utils import tree_flatten
+    from PIL import Image
+
+    from omlx.patches.deepseek_v41.convert import convert
+    from omlx.patches.deepseek_v41.loading import load
+
+    source, _ = write_checkpoint(tmp_path)
+    target = tmp_path / "converted"
+    convert(source, target)
+    eager, processor = load(target)
+    deferred, _ = load(target, defer_vision=True)
+
+    def encoder(model):
+        return {
+            name: value.nbytes
+            for name, value in tree_flatten(model.parameters())
+            if name.startswith(("vision.", "aligner."))
+        }
+
+    try:
+        assert encoder(deferred) == {}
+        size = sum(encoder(eager).values())
+        assert deferred.spared_bytes == eager.spared_bytes + size
+        text = mx.array([[3, 4, 5]])
+        np.testing.assert_array_equal(deferred(text), eager(text))
+        assert encoder(deferred) == {}
+
+        prompt = processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "image", "url": "first"}]}]
+        )
+        inputs = processor(text=[prompt], images=[Image.new("RGB", (6, 8), "red")])
+        np.testing.assert_array_equal(deferred(**inputs), eager(**inputs))
+        assert encoder(deferred) == encoder(eager)
+        assert deferred.spared_bytes == eager.spared_bytes
+    finally:
+        deferred.close()
+        eager.close()
+
+
 def test_batch_generator_ragged_prefill_and_admission():
     from mlx_lm.generate import BatchGenerator
 

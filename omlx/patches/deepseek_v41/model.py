@@ -9,6 +9,7 @@ from mlx_vlm.models.base import InputEmbeddingsFeatures
 
 from .config import ModelConfig
 from .language import LanguageModel
+from .storage import decode_array
 from .vision import Aligner, ViT
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,37 @@ class Model(nn.Module):
             self.image_start = mx.zeros((config.dim,))
             self.image_newline = mx.zeros((config.dim,))
             self.image_end = mx.zeros((config.dim,))
+        self._vision_files = []
+
+    def defer_vision(self, files):
+        """Leave the image encoder on disk until the first image.
+
+        ``files`` holds (open TensorFile, tensor names) pairs with its weights."""
+        del self.vision, self.aligner
+        self._vision_files = files
+
+    def _load_vision(self):
+        encoder = nn.Module()
+        encoder.vision, encoder.aligner = ViT(self.config), Aligner(self.config)
+        encoder.load_weights(
+            [
+                (key, decode_array(*file.read(key)))
+                for file, keys in self._vision_files
+                for key in keys
+            ]
+        )
+        mx.eval(encoder.parameters())
+        self.vision, self.aligner = encoder.vision, encoder.aligner
+        for file, _ in self._vision_files:
+            file.close()
+        self._vision_files = []
+
+    @property
+    def spared_bytes(self):
+        """Checkpoint bytes that this model does not hold in memory."""
+        return self.language_model.repacked_bytes + sum(
+            file.tensor_bytes(key) for file, keys in self._vision_files for key in keys
+        )
 
     def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
         h = self.language_model.embed(input_ids)
@@ -37,6 +69,8 @@ class Model(nn.Module):
             raise ValueError("No vision encoder in this configuration")
         if input_ids.shape[0] != 1:
             raise ValueError("Prepare image embeddings per request")
+        if self._vision_files:
+            self._load_vision()
         grids, spans, types = (
             kwargs[k] for k in ("image_grids", "image_spans", "image_types")
         )
@@ -125,6 +159,7 @@ class Model(nn.Module):
                 close = getattr(layer.engram.embed, "close", None)
                 if close is not None:
                     closers.append(close)
+        closers.extend(file.close for file, _ in self._vision_files)
 
         # Drain the prefetch worker before unmapping tables, even if another
         # cleanup fails. Attempt every closer and preserve the first error.

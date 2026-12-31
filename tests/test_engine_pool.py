@@ -4695,9 +4695,7 @@ class TestMemorySettleBarrier:
         entry.config_model_type = "deepseek_v41"
         entry.engine = MagicMock(spec=VLMBatchedEngine)
         entry.engine.has_active_requests.return_value = False
-        entry.engine._vlm_model = SimpleNamespace(
-            language_model=SimpleNamespace(repacked_bytes=12 * gib)
-        )
+        entry.engine._vlm_model = SimpleNamespace(spared_bytes=12 * gib)
         # 200 GiB of weights, estimated with 5% on top. Loading saved 12 of them.
         entry.runtime_settle_size = 210 * gib
         sleeps = []

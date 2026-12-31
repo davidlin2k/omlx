@@ -4275,7 +4275,7 @@ class EnginePool:
         if entry.config_model_type == "deepseek_v41" and isinstance(
             entry.engine, VLMBatchedEngine
         ):
-            settle_size -= int(entry.engine._vlm_model.language_model.repacked_bytes * 1.05)
+            settle_size -= int(entry.engine._vlm_model.spared_bytes * 1.05)
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 

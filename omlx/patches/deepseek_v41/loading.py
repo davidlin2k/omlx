@@ -104,6 +104,7 @@ _TENSOR_COLUMNS = ("attn.wo_b", "experts.w2")
 
 
 _EXPERT_PROJECTIONS = ("experts.w1", "experts.w2", "experts.w3")
+_VISION_ENCODER = ("vision.", "aligner.")
 
 
 def tensor_slice(key, value, rank, size, split=None):
@@ -179,6 +180,7 @@ def load(
     mtp_head=False,
     tensor_split=None,
     pack_head=False,
+    defer_vision=False,
 ):
     """Load a converted or source checkpoint.
 
@@ -190,6 +192,7 @@ def load(
     whole, since drafting runs there alone. ``tensor_split`` (a
     ``TensorSplit``) gives the tensor-parallel ranks uneven shares.
     ``pack_head`` is for serving on tensor units: a PackedHead has no gradient.
+    ``defer_vision`` reads the image encoder when the first image arrives.
     """
     path = Path(path)
     if (path / "conversion.inprogress.json").exists():
@@ -387,6 +390,17 @@ def load(
                 k for k in mapping if k.startswith("language_model.mtp.")
             )
 
+        deferred = {
+            key for key in expected_shapes if key.startswith(_VISION_ENCODER)
+        }
+        if (
+            not defer_vision
+            or source_checkpoint
+            or deferred != {key for key in mapping if key.startswith(_VISION_ENCODER)}
+        ):
+            deferred = set()
+        offload_keys |= deferred
+
         def batches():
             if source_checkpoint:
                 yield from iter_source_weights(
@@ -405,7 +419,7 @@ def load(
                     }
                     if not normal_keys:
                         continue
-                    if keys - normal_keys:
+                    if not keys - normal_keys <= deferred:
                         # Shared shards must not pull SSD-offloaded tables onto
                         # the GPU when loading their ordinary projections, nor
                         # another stage's layers onto this rank.
@@ -418,7 +432,7 @@ def load(
                         finally:
                             reader.close()
                     else:
-                        values = _load_shard(path / filename)
+                        values = _load_shard(path / filename, tuple(keys - normal_keys))
                     if tensor is not None:
                         values = {
                             key: (
@@ -548,6 +562,13 @@ def load(
         ):
             raise ValueError(
                 f"Incomplete V4.1 checkpoint; missing={sorted(expected-seen)[:8]}, extra={sorted(seen-expected)[:8]}"
+            )
+        if deferred:
+            model.defer_vision(
+                [
+                    (TensorFile(path / name), [k for k in deferred if mapping[k] == name])
+                    for name in {mapping[key] for key in deferred}
+                ]
             )
         tokenizer = PreTrainedTokenizerFast.from_pretrained(path)
         from .tool_parser import parse_tool_call, tool_call_end, tool_call_start
