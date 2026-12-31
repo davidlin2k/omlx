@@ -474,7 +474,9 @@ def sparse_topk_attention_nax(
             ],
             dtype=mx.int32,
         )
-        q = mx.contiguous(q.squeeze(0))
+        q = q.squeeze(0)
+        if q_tail is None:
+            q = mx.contiguous(q)
         out = _kernel()(
             inputs=[
                 q,
