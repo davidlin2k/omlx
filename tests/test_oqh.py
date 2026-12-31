@@ -2005,7 +2005,7 @@ def test_trellis_moe_simd_bm32_matches_bm16(monkeypatch):
 def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
     monkeypatch, inter
 ):
-    monkeypatch.setattr(moe_kernels, "PAIR_MIN_BYTES", 0)
+    monkeypatch.setattr(moe_kernels, "SHARE_MIN_BYTES", 0)
     rng = np.random.default_rng(31)
     mx.random.seed(31)
     hidden, experts = 1024, 12
@@ -2054,17 +2054,27 @@ def test_trellis_moe_rows_that_share_experts_match_their_one_row_calls(
     for rows in (2, 3, 7, 16, 32):
         got = block(*(a[:rows] for a in (x, inds, scores, residual)))
         assert mx.array_equal(got, want[:rows]).item(), rows
-    alone = [
-        block._contributions(*(a[r : r + 1] for a in (x, inds, scores)))
-        for r in range(32)
-    ]
+    want_added = mx.concatenate(
+        [block(*(a[r : r + 1] for a in (x, inds, scores))) for r in range(32)]
+    )
     for rows in (1, 2, 3, 7, 16, 32):
-        got = block.contributions(*(a[:rows] for a in (x, inds, scores)), x)
-        assert mx.array_equal(got, mx.concatenate(alone[:rows])).item(), rows
+        parts = block.contributions(*(a[:rows] for a in (x, inds, scores)), x)
+        added = mx.zeros((rows, hidden))
+        for part in parts.swapaxes(0, 1):
+            added += part
+        assert mx.array_equal(added.astype(x.dtype), want_added[:rows]).item(), rows
 
-    monkeypatch.setattr(moe_kernels, "_PAIRS_MATCH", {})
-    monkeypatch.setattr(moe_kernels.MoEBlock, "_paired", lambda _, x, *args: x * 0)
-    assert mx.array_equal(block(x, inds, scores, residual), want).item()
+    shared_rows = moe_kernels.MoEBlock._shared
+
+    def wrong_for_a_group_of_one(self, x, *args):
+        out = shared_rows(self, x, *args)
+        return mx.concatenate([out[:-1], out[-1:] * (x.shape[0] % 3 != 1)])
+
+    for wrong in (lambda _, x, *args: x * 0, wrong_for_a_group_of_one):
+        monkeypatch.setattr(moe_kernels, "_SHARED_MATCH", {})
+        monkeypatch.setattr(moe_kernels.MoEBlock, "_shared", wrong)
+        got = block(*(a[:7] for a in (x, inds, scores, residual)))
+        assert mx.array_equal(got, want[:7]).item()
 
 
 def test_trellis_modules_take_empty_inputs():
