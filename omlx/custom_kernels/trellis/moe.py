@@ -551,7 +551,8 @@ GEMM_NAX = r"""
         #pragma unroll
         for (int i = 0; i < 8; ++i) e[i] = i < NB ? BWORDG(tp, NB * dg + i, gw) : 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        group_store(pv, c, e, Ws + (16 * dtr + 4 * dg) * BKP + 16 * dtc);
+        // Metal: always taken, but without this branch the compiler makes the loop 9% slower.
+        if (lid < 128) group_store(pv, c, e, Ws + (16 * dtr + 4 * dg) * BKP + 16 * dtc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(tm) >= len) continue;
         OMLX_NAX_NO_UNROLL
@@ -650,7 +651,7 @@ A8_LOOP = r"""
     Itile.clear();
 DECODE
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        group_store(pv, c, e, Wb + ((16 * dtr + 4 * dg) * BKP) / 4 + 4 * dtc);
+        if (lid < 128) group_store(pv, c, e, Wb + ((16 * dtr + 4 * dg) * BKP) / 4 + 4 * dtc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (int(tm) >= len) continue;
         OMLX_NAX_NO_UNROLL
