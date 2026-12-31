@@ -639,7 +639,7 @@ def _waiting_rows(batch_gen: Any) -> Any:
 def _join_keeps_drafts(gen_batch: Any, joining: Any) -> bool:
     model = getattr(gen_batch, "model", None)
     if (
-        _drafter_for(model) is None
+        not (_drafter_for(model) is not None or _ragged_verify(model))
         or _cluster_mtp(model) is not None
         or not _model_supports_batch_mtp(model)
         or not _live_drafted_states(gen_batch)
@@ -671,6 +671,7 @@ def _states_kept_through_join(gen_batch: Any, joining: Any) -> Optional[Dict[Any
 def _adopt_joined_rows(gen_batch: Any, states: Dict[Any, Any], first: int) -> None:
     drafter = _drafter_for(gen_batch.model)
     chain, depth, head_clone = _resolve_mtp_chain_depth(gen_batch.model)
+    offsets = _prompt_priming._row_offsets(gen_batch.prompt_cache, len(gen_batch.uids))
     jobs = []
     for idx in range(first, len(gen_batch.uids)):
         row = _make_row_batch(gen_batch, idx, prompt_cache=gen_batch.prompt_cache)
@@ -683,8 +684,21 @@ def _adopt_joined_rows(gen_batch: Any, states: Dict[Any, Any], first: int) -> No
         _attach_depth_control(row, state, drafter, depth)
         states[state.uid] = state
         state.queue.append((int(token.item()), row._next_logprobs[0], "init"))
-        jobs.append((row, state, None, token, None))
-    drafter.draft(jobs)
+        if drafter is not None:
+            jobs.append((row, state, None, token, None))
+            continue
+        # The first verify feeds the token alone, and drafts follow its hidden state.
+        state.drafts = mx.zeros((0,), dtype=mx.uint32)
+        primed = _prompt_priming.take_primed(
+            row.model, row.prompt_cache, token, uid=state.uid, cache_offset=offsets[idx] + 1
+        )
+        if primed is None:
+            state.mtp_cache = row.model.make_mtp_cache()
+        else:
+            state.mtp_cache, state.hist_offset = primed
+            state.head_history_primed = True
+    if jobs:
+        drafter.draft(jobs)
     for name in ("_omlx_mtp_state", "_omlx_mtp_park_state"):
         gen_batch.__dict__.pop(name, None)
     gen_batch._omlx_mtp_batch_state = _MtpBatchState(states=states)
